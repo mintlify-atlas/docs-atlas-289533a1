@@ -1,0 +1,177 @@
+---
+title: "Consuming and Processing Messages from a Queue"
+sidebarTitle: "Consuming"
+description: "Use process_messages for concurrent workers, or manually consume, acknowledge, and reject messages with fine-grained control over delivery in Broccoli."
+---
+
+Broccoli offers two consumption styles: a high-level loop that handles concurrency and acknowledgment automatically, and a manual API for cases where you need precise control over when a message is acknowledged or rejected.
+
+## High-Level: process_messages
+
+`process_messages` is the recommended way to consume messages. It runs a blocking loop, spawns concurrent worker tasks, and automatically acknowledges successful messages or rejects failures:
+
+```rust
+use broccoli_queue::{queue::BroccoliQueue, brokers::broker::BrokerMessage};
+use serde::{Serialize, Deserialize};
+
+#[derive(Clone, Serialize, Deserialize)]
+struct Job { id: String, task_name: String }
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let queue = BroccoliQueue::builder("redis://localhost:6379")
+        .pool_connections(5)
+        .failed_message_retry_strategy(Default::default())
+        .build()
+        .await?;
+
+    // Process with 4 concurrent workers
+    queue.process_messages("jobs", Some(4), None, |msg: BrokerMessage<Job>| async move {
+        println!("Processing: {} (attempt {})", msg.payload.id, msg.attempts);
+        Ok(())
+    }).await?;
+
+    Ok(())
+}
+```
+
+Pass `None` as the concurrency argument to process messages one-at-a-time in the caller's async task.
+
+## With Success and Error Callbacks
+
+`process_messages_with_handlers` adds dedicated `on_success` and `on_error` callbacks that run after the main handler:
+
+```rust
+async fn process(msg: BrokerMessage<Job>) -> Result<(), BroccoliError> {
+    // returns a result value passed to on_success
+    Ok(())
+}
+
+async fn on_success(msg: BrokerMessage<Job>, result: ()) -> Result<(), BroccoliError> {
+    println!("Success: {}", msg.task_id);
+    Ok(())
+}
+
+async fn on_error(msg: BrokerMessage<Job>, err: BroccoliError) -> Result<(), BroccoliError> {
+    eprintln!("Failed {}: {}", msg.task_id, err);
+    Ok(())
+}
+
+queue.process_messages_with_handlers(
+    "jobs",
+    Some(3),
+    None,
+    process,
+    on_success,
+    on_error,
+).await?;
+```
+
+## Manual Consume Flow
+
+For fine-grained control, use the individual consume, acknowledge, and reject methods.
+
+### Blocking Consume
+
+`consume` blocks until a message is available:
+
+```rust
+let msg = queue.consume::<Job>("jobs", None).await?;
+println!("Got: {}", msg.payload.id);
+
+// Acknowledge to remove from processing queue
+queue.acknowledge("jobs", msg).await?;
+```
+
+### Non-Blocking Try Consume
+
+`try_consume` returns `None` immediately if no message is available:
+
+```rust
+if let Some(msg) = queue.try_consume::<Job>("jobs", None).await? {
+    // handle message
+    queue.acknowledge("jobs", msg).await?;
+}
+```
+
+### Batch Consume
+
+`consume_batch` blocks up to a timeout, collecting up to `batch_size` messages:
+
+```rust
+use time::Duration;
+
+let messages = queue.consume_batch::<Job>("jobs", 10, Duration::seconds(5), None).await?;
+for msg in messages {
+    println!("Batch item: {}", msg.payload.id);
+    queue.acknowledge("jobs", msg).await?;
+}
+```
+
+`try_consume_batch` is the non-blocking variant — it returns immediately with however many messages are currently available:
+
+```rust
+let messages = queue.try_consume_batch::<Job>("jobs", 10, None).await?;
+```
+
+### Reject a Message
+
+Call `reject` to increment the attempt counter and re-queue the message (or move it to the failed queue if retries are exhausted):
+
+```rust
+let msg = queue.consume::<Job>("jobs", None).await?;
+// something went wrong
+queue.reject("jobs", msg).await?;
+```
+
+### Cancel a Message
+
+`cancel` permanently deletes a message by its task ID without moving it to the failed queue:
+
+```rust
+queue.cancel("jobs", task_id.to_string()).await?;
+```
+
+## ConsumeOptions
+
+Pass `ConsumeOptions` to any consume method to tune behaviour:
+
+```rust
+use broccoli_queue::queue::ConsumeOptions;
+
+let opts = ConsumeOptions::builder()
+    .auto_ack(true)          // auto-acknowledge on consume
+    .fairness(true)          // consume from fairness sub-queues (Redis only)
+    .consume_wait(std::time::Duration::from_millis(10)) // allow tokio cancellation
+    .handler_ack(false)      // skip auto-ack after handler (manual ack)
+    .build();
+
+let msg = queue.consume::<Job>("jobs", Some(opts)).await?;
+```
+
+<Warning>
+If `auto_ack` is `true`, calling `acknowledge` or `reject` on the consumed message afterward will return an error. The message is already removed from the processing queue.
+</Warning>
+
+<Note>
+Setting `consume_wait` to a non-zero duration allows Tokio to cancel spawned consumer tasks cleanly. Set it to `Duration::ZERO` for lowest latency, or a few milliseconds when you need graceful shutdown support.
+</Note>
+
+### handler_ack = false Pattern
+
+Set `handler_ack(false)` when your handler spawns a long-running task and you want acknowledgment to happen externally:
+
+```rust
+let opts = ConsumeOptions::builder().handler_ack(false).build();
+
+queue.process_messages("jobs", Some(4), Some(opts), |msg: BrokerMessage<Job>| async move {
+    let queue_clone = queue.clone();
+    let topic = "jobs".to_string();
+    tokio::spawn(async move {
+        do_long_work(&msg.payload).await;
+        // manually ack when the long work is done
+        let _ = queue_clone.acknowledge(&topic, msg).await;
+    });
+    Ok(()) // handler returns immediately; ack happens later
+}).await?;
+```

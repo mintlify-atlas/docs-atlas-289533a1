@@ -1,0 +1,383 @@
+---
+title: "BroccoliQueue API Reference"
+sidebarTitle: "BroccoliQueue"
+description: "Full API reference for BroccoliQueue — the main struct for publishing, consuming, acknowledging, rejecting, and processing messages in Broccoli."
+---
+
+The `BroccoliQueue` struct is the core interface for interacting with Broccoli's message broker system. It provides methods for publishing messages, consuming messages with various options, and processing messages with custom handlers in both single-threaded and concurrent configurations.
+
+## Creating a BroccoliQueue
+
+All BroccoliQueue instances are created through builder methods that configure broker connection, retry strategy, and other behaviors:
+
+### `builder(broker_url)` → `BroccoliQueueBuilder`
+
+Creates a new `BroccoliQueueBuilder` instance using the specified broker URL. This is the standard entry point for building a queue.
+
+<ParamField body="broker_url" type="&str" required>
+  Connection string for the message broker (e.g., "redis://localhost:6379" or "amqp://guest:guest@localhost:5672")
+</ParamField>
+
+<ParamField body="returns" type="BroccoliQueueBuilder">
+  A new builder instance for configuration
+</ParamField>
+
+```rust
+use broccoli_queue::queue::BroccoliQueue;
+
+async fn create_queue() -> Result<BroccoliQueue, Box<dyn std::error::Error>> {
+    let queue = BroccoliQueue::builder("redis://localhost:6379")
+        .build()
+        .await?;
+    
+    Ok(queue)
+}
+```
+
+### `builder_with(db)` → `BroccoliQueueBuilder` (surrealdb feature only)
+
+Creates a builder using an existing SurrealDB connection instead of connecting through the broker. Requires the `surrealdb` feature to be enabled.
+
+<ParamField body="db" type="surrealdb::Surreal<surrealdb::engine::any::Any>" required>
+  Existing SurrealDB database connection to be reused
+</ParamField>
+
+<ParamField body="returns" type="BroccoliQueueBuilder">
+  A new builder instance configured for SurrealDB
+</ParamField>
+
+<Note>Only available when compiled with the `surrealdb` feature enabled.</Note>
+
+## Publishing Messages
+
+Broccoli supports both single message publishing and batch publishing with various options.
+
+### `publish(topic, disambiguator, message, options)` → `Result<BrokerMessage<T>, BroccoliError>`
+
+Publishes a message to the specified topic with optional publish configuration.
+
+<ParamField body="topic" type="&str" required>
+  Name of the topic/queue where the message will be published
+</ParamField>
+
+<ParamField body="disambiguator" type="Option<String>" required>
+  Optional identifier to group messages for fairness queueing. When specified, ensures messages with the same disambiguator are processed fairly
+</ParamField>
+
+<ParamField body="message" type="&T" required>
+  Message content where `T: Clone + Serialize + DeserializeOwned`
+</ParamField>
+
+<ParamField path="options" type="Option<PublishOptions>" optional>
+  Optional publish configuration for TTL, priority, delay, or scheduled delivery
+</ParamField>
+
+<ParamField body="returns" type="Result<BrokerMessage<T>, BroccoliError>">
+  The published message with its assigned `task_id`
+</ParamField>
+
+```rust
+use broccoli_queue::queue::{BroccoliQueue, PublishOptions};
+use broccoli_queue::brokers::broker::BrokerMessage;
+use serde::{Serialize, Deserialize};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct InvoiceData {
+    id: String,
+    amount: f64,
+}
+
+async fn publish_example() -> Result<BrokerMessage<InvoiceData>, Box<dyn std::error::Error>> {
+    let queue = BroccoliQueue::builder("redis://localhost:6379").build().await?;
+    
+    let invoice = InvoiceData {
+        id: "INV-123".to_string(),
+        amount: 299.99,
+    };
+    
+    let message = queue.publish("invoices", Some("customer_abc".to_string()), &invoice, None).await?;
+    
+    Ok(message)
+}
+```
+
+### `publish_batch(topic, disambiguator, messages, options)` → `Result<Vec<BrokerMessage<T>>, BroccoliError>`
+
+Publishes a batch of messages to the specified topic in a single operation.
+
+<ParamField body="topic" type="&str" required>
+  Name of the topic where all messages will be published
+</ParamField>
+
+<ParamField body="disambiguator" type="Option<String>" required>
+  Optional disambiguator applied to all messages in the batch
+</ParamField>
+
+<ParamField body="messages" type="impl IntoIterator<Item = T>" required>
+  Collection of messages to publish where each `T: Clone + Serialize + DeserializeOwned`
+</ParamField>
+
+<ParamField path="options" type="Option<PublishOptions>" optional>
+  Optional publish options applied to all messages in the batch
+</ParamField>
+
+<ParamField body="returns" type="Result<Vec<BrokerMessage<T>>, BroccoliError>">
+  Vector of published messages with their assigned task IDs
+</ParamField>
+
+## Consuming Messages
+
+Broccoli provides both blocking and non-blocking message consumption methods.
+
+### `consume(topic, options)` → `Result<BrokerMessage<T>, BroccoliError>`
+
+Blocking consume that waits until a message is available. The consumed message will not be automatically acknowledged.
+
+<ParamField body="topic" type="&str" required>
+  Name of the topic from which to consume
+</ParamField>
+
+<ParamField path="options" type="Option<ConsumeOptions>" optional>
+  Optional consume configuration for auto-acknowledgment, fairness, etc.
+</ParamField>
+
+<ParamField body="returns" type="Result<BrokerMessage<T>, BroccoliError>">
+  The consumed message ready for processing
+</ParamField>
+
+<Warning>
+  After calling `consume`, you must either call `acknowledge` to remove the message from processing or `reject` to re-queue it. Not doing so will leave messages in an incomplete state.
+</Warning>
+
+### `try_consume(topic, options)` → `Result<Option<BrokerMessage<T>>, BroccoliError>`
+
+Non-blocking consume that returns `None` immediately if no message is available.
+
+<ParamField body="topic" type="&str" required>
+  Name of the topic from which to consume
+</ParamField>
+
+<ParamField path="options" type="Option<ConsumeOptions>" optional>
+  Optional consume configuration
+</ParamField>
+
+<ParamField body="returns" type="Result<Option<BrokerMessage<T>>, BroccoliError>">
+  `Some(message)` if available, `None` if no messages exist
+</ParamField>
+
+### `consume_batch(topic, batch_size, timeout, options)` → `Result<Vec<BrokerMessage<T>>, BroccoliError>`
+
+Blocking batch consume that waits up to the specified timeout to collect messages.
+
+<ParamField body="topic" type="&str" required>
+  Name of the topic from which to consume
+</ParamField>
+
+<ParamField body="batch_size" type="usize" required>
+  Maximum number of messages to attempt to collect
+</ParamField>
+
+<ParamField body="timeout" type="Duration" required>
+  Maximum duration to wait for messages
+</ParamField>
+
+<ParamField path="options" type="Option<ConsumeOptions>" optional>
+  Optional consume configuration
+</ParamField>
+
+<ParamField body="returns" type="Result<Vec<BrokerMessage<T>>, BroccoliError>">
+  Vector of consumed messages, which may contain fewer than `batch_size` entries
+</ParamField>
+
+### `try_consume_batch(topic, batch_size, options)` → `Result<Vec<BrokerMessage<T>>, BroccoliError>`
+
+Non-blocking batch consume that immediately returns available messages.
+
+<ParamField body="topic" type="&str" required>
+  Name of the topic from which to consume
+</ParamField>
+
+<ParamField body="batch_size" type="usize" required>
+  Maximum number of messages to attempt to consume
+</ParamField>
+
+<ParamField path="options" type="Option<ConsumeOptions>" optional>
+  Optional consume configuration
+</ParamField>
+
+<ParamField body="returns" type="Result<Vec<BrokerMessage<T>>, BroccoliError>">
+  Vector of available messages, which may be empty
+</ParamField>
+
+## Message Acknowledgment
+
+Process messages from the broker by acknowledging their completion.
+
+### `acknowledge(topic, message)` → `Result<(), BroccoliError>`
+
+Acknowledges that a message has been successfully processed, removing it from the processing queue.
+
+<ParamField body="topic" type="&str" required>
+  Name of the topic containing the message
+</ParamField>
+
+<ParamField body="message" type="BrokerMessage<T>" required>
+  The message to acknowledge
+</ParamField>
+
+<ParamField body="returns" type="Result<(), BroccoliError>">
+  Success or error status
+</ParamField>
+
+### `reject(topic, message)` → `Result<(), BroccoliError>`
+
+Rejects message processing, increments the attempt counter, and re-queues the message. After the retry limit, messages are moved to the failed queue.
+
+<ParamField body="topic" type="&str" required>
+  Name of the topic containing the message
+</ParamField>
+
+<ParamField body="message" type="BrokerMessage<T>" required>
+  The message to reject
+</ParamField>
+
+<ParamField body="returns" type="Result<(), BroccoliError>">
+  Success or error status
+</ParamField>
+
+### `cancel(topic, message_id: String)` → `Result<(), BroccoliError>`
+
+Permanently deletes a message from the queue by its ID.
+
+<ParamField body="topic" type="&str" required>
+  Name of the topic containing the message
+</ParamField>
+
+<ParamField body="message_id" type="String" required>
+  The unique task ID of the message to delete
+</ParamField>
+
+<ParamField body="returns" type="Result<(), BroccoliError>">
+  Success or error status
+</ParamField>
+
+## Queue Management
+
+### `size(queue_name)` → `Result<HashMap<String, u64>, BroccoliError>`
+
+Returns a map of queue names to their sizes. For fairness queues, this includes all sub-queues by disambiguator.
+
+<ParamField body="queue_name" type="&str" required>
+  Name of the queue to measure
+</ParamField>
+
+<ParamField body="returns" type="Result<HashMap<String, u64>, BroccoliError>">
+  Map of queue/sub-queue names to their message counts
+</ParamField>
+
+### `queue_status(queue_name, disambiguator)` → `Result<QueueStatus, BroccoliError>` (management feature)
+
+Retrieves detailed status of a specific queue. Only available when compiled with the `management` feature.
+
+<ParamField body="queue_name" type="String" required>
+  Name of the queue to check
+</ParamField>
+
+<ParamField body="disambiguator" type="Option<String>" required>
+  Optional disambiguator for sub-queue status
+</ParamField>
+
+<ParamField body="returns" type="Result<QueueStatus, BroccoliError>">
+  Detailed queue status information
+</ParamField>
+
+<Note>Only available when compiled with the `management` feature enabled.</Note>
+
+## Processing Messages
+
+Broccoli includes integrated message processing loops that combine consuming and acknowledging with your own handler functions.
+
+### `process_messages(topic, concurrency, consume_options, handler)` → `Result<(), BroccoliError>`
+
+Blocking message processing loop that continuously consumes and processes messages using the provided handler function.
+
+<ParamField body="topic" type="&str" required>
+  Name of the topic to process
+</ParamField>
+
+<ParamField body="concurrency" type="Option<usize>" optional>
+  Maximum concurrent processing workers. If None, processes messages sequentially
+</ParamField>
+
+<ParamField path="consume_options" type="Option<ConsumeOptions>" optional>
+  Optional consume configuration including custom acknowledgment behavior
+</ParamField>
+
+<ParamField body="handler" type="Fn(BrokerMessage<T>) -> Future<Result<(), BroccoliError>>" required>
+  Asynchronous handler function that processes each message
+</ParamField>
+
+<ParamField body="returns" type="Result<(), BroccoliError>">
+  Runs forever, returns only on error
+</ParamField>
+
+<Warning>This function runs an infinite loop and never returns normally. It processes messages continuously until encountering an unrecoverable error.</Warning>
+
+### `process_messages_with_handlers(topic, concurrency, consume_options, message_handler, on_success, on_error)` → `Result<(), BroccoliError>`
+
+Advanced message processing with separate handlers for message processing, successful completion, and error handling.
+
+<ParamField body="topic" type="&str" required>
+  Name of the topic to process
+</ParamField>
+
+<ParamField body="concurrency" type="Option<usize>" optional>
+  Maximum concurrent processing workers
+</ParamField>
+
+<ParamField path="consume_options" type="Option<ConsumeOptions>" optional>
+  Optional consume configuration
+</ParamField>
+
+<ParamField body="message_handler" type="Fn(BrokerMessage<T>) -> Future<Result<R, BroccoliError>>" required>
+  Asynchronous handler that processes messages and returns a result
+</ParamField>
+
+<ParamField body="on_success" type="Fn(BrokerMessage<T>, R) -> Future<Result<(), BroccoliError>>" required>
+  Success handler called when message processing succeeds
+</ParamField>
+
+<ParamField body="on_error" type="Fn(BrokerMessage<T>, BroccoliError) -> Future<Result<(), BroccoliError>>" required>
+  Error handler called when message processing fails
+</ParamField>
+
+<ParamField body="returns" type="Result<(), BroccoliError>">
+  Runs forever processing messages
+</ParamField>
+
+```rust
+use broccoli_queue::queue::{BroccoliQueue, ConsumeOptions};
+use broccoli_queue::brokers::broker::BrokerMessage;
+use broccoli_queue::error::BroccoliError;
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct TaskData {
+    task_type: String,
+    data: String,
+}
+
+async fn process_tasks(queue: &BroccoliQueue) -> Result<(), BroccoliError> {
+    let handle_message = |message: BrokerMessage<TaskData>| async move {
+        println!("Processing: {} - {}", message.payload.task_type, message.task_id);
+        // Your processing logic here
+        Ok(())
+    };
+    
+    // Process with single worker, manual acknowledgment after handler completes
+    let consume_options = ConsumeOptions::builder()
+        .handler_ack(true)  // Automatically acknowledge after successful handler
+        .build();
+        
+    queue.process_messages("tasks", Some(1), Some(consume_options), handle_message).await
+}
+```

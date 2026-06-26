@@ -1,0 +1,221 @@
+---
+title: "SurrealDB as Broccoli Message Broker"
+sidebarTitle: "SurrealDB"
+description: "SurrealDB is Broccoli's embedded-capable broker backend. Use mem:// for in-process testing or ws:// to connect to a running SurrealDB instance."
+---
+
+SurrealDB provides Broccoli with unique capabilities — it can run embedded directly in your process for testing (using `mem://`) or connect to a SurrealDB server for distributed scenarios. This makes it excellent for development, testing, and scenarios requiring embedded capabilities.
+
+## Feature Flag
+
+SurrealDB support requires enabling the `surrealdb` feature flag:
+
+```toml
+[dependencies]
+broccoli_queue = { version = "0.4", default-features = false, features = ["surrealdb"] }
+```
+
+## Connection URLs
+
+SurrealDB supports multiple connection modes:
+
+### In-Memory (Testing)
+```rust
+use broccoli_queue::BroccoliQueue;
+
+// Embedded database in your process
+let queue = BroccoliQueue::builder("mem://")
+    .build()
+    .await?;
+```
+
+### WebSocket Connection
+```rust
+// Connect to SurrealDB server
+let queue = BroccoliQueue::builder(
+    "ws://localhost:8000?ns=app&db=broccoli&username=root&password=root"
+).build().await?;
+```
+
+### Secure WebSocket
+```rust
+// TLS-encrypted connection
+let queue = BroccoliQueue::builder(
+    "wss://surreal.example.com?ns=prod&db=queue&username=user&password=pass"
+).build().await?;
+```
+
+## Required URL Parameters
+
+WebSocket connections require these query parameters:
+
+- **`ns`** - Namespace name
+- **`db`** - Database name  
+- **`username`** - Authentication username
+- **`password`** - Authentication password
+
+## Connection Methods
+
+### Via URL (Standard)
+```rust
+let queue = BroccoliQueue::builder("mem://")  // In-memory
+    .build()
+    .await?;
+
+let queue = BroccoliQueue::builder(
+    "ws://localhost:8000?ns=test&db=queue&username=root&password=root"
+).build().await?;
+```
+
+### Via Existing Connection
+For advanced use cases, provide an existing SurrealDB connection:
+
+```rust
+use broccoli_queue::BroccoliQueue;
+use surrealdb::{engine::any::Any, Surreal};
+
+// Create your own database connection
+let db: Surreal<Any> = Surreal::new("mem://").await?;
+db.use_ns("app").use_db("broccoli").await?;
+
+// Use with Broccoli
+#[cfg(feature = "surrealdb")]
+let queue = BroccoliQueue::builder_with(db)
+    .build()
+    .await?;
+```
+
+<Note>
+The `builder_with()` method requires the `surrealdb` feature and accepts any valid `Surreal<Any>` connection.
+</Note>
+
+## Architecture
+
+SurrealDB backend uses specialized record structures:
+
+### Message Records
+- **Main message:** `{queue_name}:{message_id}`
+- **Queue entry:** `queue:{queue_name}:[priority,timestamp,message_id]`
+- **Processing:** Separate tracking for in-flight messages
+- **Failed messages:** Dedicated failed queue storage
+
+### Table Structure
+- Automatic table creation per queue
+- Live queries for blocking consume operations
+- Transactional operations for message processing
+
+## Priority System
+
+Supports 5-level priority system (1-5):
+
+```rust
+queue.publish("tasks", None, &task_data, Some(PublishOptions {
+    priority: Some(2),  // High priority
+    ..Default::default()
+}))
+.await?;
+```
+
+- **Priority range:** 1 (highest) to 5 (lowest)
+- **Sorting:** By priority then timestamp
+- **Fair scheduling:** Supported via disambiguators
+
+## Live Queries
+
+SurrealDB supports efficient blocking consume via live queries:
+
+```rust
+// Blocks efficiently until message available
+let message = queue.consume("jobs", None).await?;
+```
+
+- **Implementation:** SurrealDB live queries
+- **Efficiency:** No polling overhead
+- **Notifications:** Real-time message availability
+
+## Limitations
+
+<Warning>
+SurrealDB backend has several production limitations:
+</Warning>
+
+### Concurrency Issues
+- **Operation conflicts** may occur under high concurrency
+- **Error type:** `BrokerNonIdempotentOp` during race conditions
+- **Recommendation:** Rate limiting or batch processing for high-throughput scenarios
+
+### Management Support
+Limited management operations support:
+- ✅ Basic publish/consume
+- ✅ Acknowledge/reject mechanisms
+- ⚠️ Some operations may return `BrokerError::NotImplemented`
+
+### Performance Characteristics
+- **Designed for:** Development, testing, embedded scenarios
+- **Not recommended for:** High-throughput production workloads
+- **Alternative backends:** Redis or RabbitMQ for production
+
+## When to Use SurrealDB
+
+### Perfect for:
+- **Unit testing** with `mem://`
+- **Integration testing** without external dependencies 
+- **Embedded applications** requiring local message queues
+- **Development environments** with local databases
+
+### Consider alternatives when:
+- **High throughput** requirements (>1000 msg/s)
+- **Production workloads** with strict reliability needs
+- **Complex queue topologies** with many queues
+
+## Complete Example
+
+```rust
+use broccoli_queue::{BroccoliQueue, PublishOptions};
+use surrealdb::{engine::any::Any, Surreal};
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct TestMessage {
+    content: String,
+}
+
+async fn surrealdb_examples() -> Result<(), Box<dyn std::error::Error>> {
+    // Example 1: In-memory for testing
+    let queue_mem = BroccoliQueue::builder("mem://")
+        .build()
+        .await?;
+    
+    let msg = TestMessage {
+        content: "Hello from memory".to_string(),
+    };
+    queue_mem.publish("test-queue", None, &msg, None).await?;
+    
+    // Example 2: Connect to server
+    let queue_ws = BroccoliQueue::builder(
+        "ws://localhost:8000?ns=app&db=queue&username=root&password=root"
+    ).build().await?;
+    
+    let msg = TestMessage {
+        content: "Production message".to_string(),
+    };
+    queue_ws.publish("real-queue", None, &msg, Some(PublishOptions {
+        priority: Some(1),
+        ..Default::default()
+    }))
+    .await?;
+    
+    // Example 3: Existing connection
+    #[cfg(feature = "surrealdb")]
+    {
+        let db: Surreal<Any> = Surreal::new("mem://").await?;
+        db.use_ns("test").use_db("unit-tests").await?;
+        
+        let queue_custom = BroccoliQueue::builder_with(db)
+            .build()
+            .await?;
+    }
+    
+    Ok(())
+}
+```

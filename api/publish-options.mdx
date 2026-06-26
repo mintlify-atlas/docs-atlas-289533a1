@@ -1,0 +1,273 @@
+---
+title: "PublishOptions: TTL, Priority, Delay, and Scheduling"
+sidebarTitle: "PublishOptions"
+description: "PublishOptions controls message TTL, delivery priority (1-5), relative delay, and absolute scheduled delivery time when publishing to Broccoli."
+---
+
+The `PublishOptions` struct provides fine-grained control over message publishing, including time-to-live, delivery priority, relative delays, and absolute scheduled delivery times. All options are optional and have sensible defaults.
+
+## Configuration Fields
+
+### Field: `ttl: Option<time::Duration>`
+
+Sets the time-to-live duration for the message. Messages expire and are automatically removed after this duration.
+
+<ParamField body="ttl" type="Option<time::Duration>" required>
+  Optional message expiry duration. Messages removed automatically after TTL expires
+</ParamField>
+
+### Field: `priority: Option<u8>`
+
+Sets the delivery priority level with 1 being highest and 5 being lowest priority. Default is 5 (lowest).
+
+<ParamField body="priority" type="Option<u8>" required>
+  Priority level between 1 (highest) and 5 (lowest). Panics if outside 1-5
+</ParamField>
+
+<Warning>Setting priority outside the range of 1-5 will cause a panic at runtime.</Warning>
+
+### Field: `delay: Option<time::Duration>`
+
+Applies a relative delay from now before the message becomes available for consumption.
+
+<ParamField body="delay" type="Option<time::Duration>" required>
+  Relative delay before the message becomes available for delivery
+</ParamField>
+
+### Field: `scheduled_at: Option<time::OffsetDateTime>`
+
+Sets an absolute UTC timestamp for when the message should become available for consumption.
+
+<ParamField body="scheduled_at" type="Option<time::OffsetDateTime>" required>
+  Absolute scheduled delivery time in UTC
+</ParamField>
+
+## PublishOptionsBuilder Methods
+
+### `builder()` → `PublishOptionsBuilder`
+
+Creates a new `PublishOptionsBuilder` instance with all options unset.
+
+<ParamField body="returns" type="PublishOptionsBuilder">
+  New builder instance ready for configuration
+</ParamField>
+
+### `.ttl(duration: Duration)` → Self
+
+Sets the time-to-live duration for the message.
+
+<ParamField body="duration" type="Duration" required>
+  Duration after which the message expires
+</ParamField>
+
+<ParamField body="returns" type="PublishOptionsBuilder">
+  Self for method chaining
+</ParamField>
+
+### `.delay(duration: Duration)` → Self
+
+Sets a relative delay before the message becomes available for delivery.
+
+<ParamField body="duration" type="Duration" required>
+  Delay duration before message becomes available
+</ParamField>
+
+<ParamField body="returns" type="PublishOptionsBuilder">
+  Self for method chaining
+</ParamField>
+
+### `.schedule_at(time: OffsetDateTime)` → Self
+
+Sets an absolute UTC timestamp for scheduled delivery.
+
+<ParamField body="time" type="OffsetDateTime" required>
+  Absolute delivery time in UTC
+</ParamField>
+
+<ParamField body="returns" type="PublishOptionsBuilder">
+  Self for method chaining
+</ParamField>
+
+### `.priority(priority: u8)` → Self
+
+Sets the message priority level.
+
+<ParamField body="priority" type="u8" required>
+  Priority from 1 (highest) to 5 (lowest). Panics if not in range
+</ParamField>
+
+<ParamField body="returns" type="PublishOptionsBuilder">
+  Self for method chaining
+</ParamField>
+
+### `.build()` → `PublishOptions`
+
+Builds the final `PublishOptions` instance with all configured values.
+
+<ParamField body="returns" type="PublishOptions">
+  Completed PublishOptions ready to use
+</ParamField>
+
+## Code Examples
+
+### Priority Message Example
+
+```rust
+use broccoli_queue::queue::{BroccoliQueue, PublishOptions};
+use time::{Duration, OffsetDateTime};
+use serde::{Serialize, Deserialize};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct UrgentTask {
+    task_id: String,
+    description: String,
+}
+
+async fn priority_example() -> Result<(), Box<dyn std::error::Error>> {
+    let queue = BroccoliQueue::builder("redis://localhost:6379")
+        .build()
+        .await?;
+    
+    let urgent_task = UrgentTask {
+        task_id: "TASK-123".to_string(),
+        description: "Fix critical service issue".to_string(),
+    };
+    
+    // Publish urgent priority message
+    let options = PublishOptions::builder()
+        .priority(1)  // Highest priority
+        .build();
+    
+    queue.publish("tasks", None, &urgent_task, Some(options)).await?;
+    Ok(())
+}
+```
+
+### Message Delay Example
+
+```rust
+use broccoli_queue::queue::PublishOptions;
+use time::Duration;
+
+async fn delay_example() -> Result<(), Box<dyn std::error::Error>> {
+    let queue = BroccoliQueue::builder("redis://localhost:6379")
+        .build()
+        .await?;
+    
+    let scheduled_task = "Send daily report";
+    
+    // Publish message with 1 hour delay
+    let options = PublishOptions::builder()
+        .delay(Duration::hours(1))
+        .build();
+    
+    queue.publish("reports", None, &scheduled_task, Some(options)).await?;
+    Ok(())
+}
+```
+
+### Scheduled Message Example
+
+```rust
+use broccoli_queue::queue::PublishOptions;
+use time::OffsetDateTime;
+
+async fn scheduled_at_example() -> Result<(), Box<dyn std::error::Error>> {
+    let queue = BroccoliQueue::builder("redis://localhost:6379")
+        .build()
+        .await?;
+    
+    let meeting_reminder = "Monthly review meeting";
+    
+    // Schedule message for tomorrow at 9 AM UTC
+    let tomorrow_9am = OffsetDateTime::now_utc()
+        .date()
+        .next_day()
+        .unwrap()
+        .with_hms(9, 0, 0)
+        .unwrap();
+        
+    let options = PublishOptions::builder()
+        .schedule_at(tomorrow_9am)
+        .build();
+    
+    queue.publish("reminders", None, &meeting_reminder, Some(options)).await?;
+    Ok(())
+}
+```
+
+### Message TTL Example
+
+```rust
+use broccoli_queue::queue::PublishOptions;
+use time::Duration;
+
+async fn ttl_example() -> Result<(), Box<dyn std::error::Error>> {
+    let queue = BroccoliQueue::builder("redis://localhost:6379")
+        .build()
+        .await?;
+    
+    let limited_offer = "Flash sale notification";
+    
+    // Message expires after 24 hours
+    let options = PublishOptions::builder()
+        .ttl(Duration::days(1))
+        .build();
+    
+    queue.publish("offers", None, &limited_offer, Some(options)).await?;
+    Ok(())
+}
+```
+
+### Combined Options Example
+
+```rust
+use broccoli_queue::queue::PublishOptions;
+use time::{Duration, OffsetDateTime};
+
+async fn combined_options_example() -> Result<(), Box<dyn std::error::Error>> {
+    let queue = BroccoliQueue::builder("redis://localhost:6379")
+        .enable_scheduling(true)  // Required for scheduling features
+        .build()
+        .await?;
+    
+    let campaign_start = "Marketing campaign launch";
+    
+    // High priority message scheduled for next Monday 8 AM, expires after 7 days
+    let next_monday = OffsetDateTime::now_utc()
+        .date()
+        .next_day()
+        .unwrap()
+        .next_day()
+        .unwrap();
+        
+    if next_monday.weekday() != time::Weekday::Monday {
+        // Find next Monday
+        unimplemented!("Add logic to find next Monday");
+    }
+    let monday_8am = next_monday.with_hms(8, 0, 0).unwrap();
+    
+    let options = PublishOptions::builder()
+        .priority(2)                         // High priority
+        .schedule_at(monday_8am)            // Monday 8 AM UTC
+        .ttl(Duration::days(7))             // Expires after 7 days
+        .build();
+    
+    queue.publish("campaigns", None, &campaign_start, Some(options)).await?;
+    Ok(())
+}
+```
+
+## Important Notes
+
+<Note>
+  The `enable_scheduling(true)` option must be set on `BroccoliQueueBuilder` when building the queue to use delay or scheduled delivery features.
+</Note>
+
+<Note>
+  When both `delay` and `scheduled_at` are specified, `scheduled_at` takes precedence and `delay` is ignored.
+</Note>
+
+<Warning>
+  Setting priority outside the valid range of 1-5 will cause a panic at runtime. Always validate your priority values.
+</Warning>

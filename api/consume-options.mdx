@@ -1,0 +1,297 @@
+---
+title: "ConsumeOptions: Acknowledgment and Fairness Settings"
+sidebarTitle: "ConsumeOptions"
+description: "ConsumeOptions controls auto-acknowledgment, fairness queue routing, consume loop wait time, and post-handler acknowledgment behaviour in Broccoli."
+---
+
+The `ConsumeOptions` struct provides fine-grained control over message consumption behavior, including auto-acknowledgment, fairness queueing, consume loop timing, and post-handler acknowledgment handling. All options are optional with sensible defaults.
+
+## Configuration Fields
+
+### Field: `auto_ack: Option<bool>`
+
+Controls whether messages are automatically acknowledged when consumed. Default is `false` (manual acknowledgment).
+
+<ParamField body="auto_ack" type="Option<bool>" required>
+  If true, messages are automatically acknowledged when consumed. Manual ack/reject fails with error
+</ParamField>
+
+<Warning>
+  After auto-acknowledging a message, calling `acknowledge` or `reject` afterward will return an error because the message has already been removed from processing.
+</Warning>
+
+### Field: `fairness: Option<bool>`
+
+Controls whether to consume from fairness sub-queues. Only supported by the Redis broker.
+
+<ParamField body="fairness" type="Option<bool>" required>
+  If set true/false, consumes from fairness queues. Only Redis broker supports this
+</ParamField>
+
+### Field: `consume_wait: Option<std::time::Duration>`
+
+Sets sleep duration in consume polling loops. Default is zero. Setting a value >0 allows tokio::spawn cancellation.
+
+<ParamField body="consume_wait" type="Option<std::time::Duration>" required>
+  Sleep time between consume attempts. Set >0 to enable loop cancellation
+</ParamField>
+
+### Field: `handler_ack: Option<bool>`
+
+Controls whether `process_messages` automatically acknowledges messages after successful handler execution. Default is `true`.
+
+<ParamField body="handler_ack" type="Option<bool>" required>
+  False means handlers must manually acknowledge messages after processing
+</ParamField>
+
+## ConsumeOptionsBuilder Methods
+
+### `builder()` → `ConsumeOptionsBuilder`
+
+Creates a new `ConsumeOptionsBuilder` with all options unset (using defaults).
+
+<ParamField body="returns" type="ConsumeOptionsBuilder">
+  New builder ready for configuration
+</ParamField>
+
+### `.auto_ack(bool)` → Self
+
+Sets whether messages are auto-acknowledged upon consumption.
+
+<ParamField body="bool" type="bool" required>
+  True to auto-acknowledge messages when consumed
+</ParamField>
+
+<ParamField body="returns" type="ConsumeOptionsBuilder">
+  Self for method chaining
+</ParamField>
+
+### `.fairness(bool)` → Self
+
+Sets fairness queue behavior (Redis only).
+
+<ParamField body="bool" type="bool" required>
+  Whether to consume from fairness sub-queues
+</ParamField>
+
+<ParamField body="returns" type="ConsumeOptionsBuilder">
+  Self for method chaining
+</ParamField>
+
+### `.consume_wait(Duration)` → Self
+
+Time to wait between consume attempts, enabling loop interruption.
+
+<ParamField body="consume_wait" type="Duration" required>
+  Sleep duration between consume iterations
+</ParamField>
+
+<ParamField body="returns" type="ConsumeOptionsBuilder">
+  Self for method chaining
+</ParamField>
+
+### `.handler_ack(bool)` → Self
+
+Controls whether process_messages calls acknowledge after successful handlers.
+
+<ParamField body="bool" type="bool" required>
+  True to automatically acknowledge after successful handler (default), false to skip acknowledgment
+</ParamField>
+
+<ParamField body="returns" type="ConsumeOptionsBuilder">
+  Self for method chaining
+</ParamField>
+
+### `.build()` → `ConsumeOptions`
+
+Builds the final `ConsumeOptions` instance with configured values.
+
+<ParamField body="returns" type="ConsumeOptions">
+  Completed ConsumeOptions ready to use
+</ParamField>
+
+## Code Examples
+
+### Auto-Acknowledgment Example
+
+```rust
+use broccoli_queue::queue::{BroccoliQueue, ConsumeOptions};
+use broccoli_queue::brokers::broker::BrokerMessage;
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct SensorData {
+    device_id: String,
+    temperature: f64,
+}
+
+async fn auto_ack_example() -> Result<(), Box<dyn std::error::Error>> {
+    let queue = BroccoliQueue::builder("redis://localhost:6379")
+        .build()
+        .await?;
+    
+    let consume_options = ConsumeOptions::builder()
+        .auto_ack(true)  // Messages auto-acknowledged when consumed
+        .build();
+    
+    // Messages are automatically acknowledged
+    let message = queue.consume::<SensorData>("sensors", Some(consume_options)).await;
+    
+    // Cannot call acknowledge/reject after auto-ack. Returns error if attempted.
+    Ok(())
+}
+```
+
+### Fairness Queue Consumption (Redis)
+
+```rust
+use broccoli_queue::queue::{BroccoliQueue, ConsumeOptions};
+use serde::{Serialize, Deserialize};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct UserRequest {
+    user_id: String,
+    request_type: String,
+}
+
+async fn fairness_example() -> Result<(), Box<dyn std::error::Error>> {
+    let queue = BroccoliQueue::builder("redis://localhost:6379")
+        .build()
+        .await?;
+    
+    let consume_options = ConsumeOptions::builder()
+        .fairness(true)  // Consume from fairness sub-queues
+        .build();
+    
+    // Consumes fairly from all user sub-queues
+    let request = queue.consume::<UserRequest>("user_requests", Some(consume_options)).await?
+        .expect("Expected message");
+    
+    // Process the fairly-selected request
+    println!("Processing request from user: {}", request.payload.user_id);
+    
+    Ok(())
+}
+```
+
+### Polling Loop with Cancellation (Handler Ack=False)
+
+```rust
+use broccoli_queue::queue::{BroccoliQueue, ConsumeOptions};
+use broccoli_queue::brokers::broker::BrokerMessage;
+use broccoli_queue::error::BroccoliError;
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct LongRunningTask {
+    task_id: String,
+    data: String,
+}
+
+async fn handler_ack_example() -> Result<(), Box<dyn std::error::Error>> {
+    let queue = BroccoliQueue::builder("redis://localhost:6379")
+        .build()
+        .await?;
+    
+    let consume_options = ConsumeOptions::builder()
+        .handler_ack(false)           // Do not auto-ack after handler
+        .consume_wait(Duration::from_millis(100))  // Enable cancellation
+        .build();
+    
+    queue.process_messages::<LongRunningTask, _, _>(
+        "background_tasks",
+        Some(5),  // 5 concurrent workers
+        Some(consume_options),
+        |message: BrokerMessage<LongRunningTask>| async move {
+            // This handler doesn't acknowledge; a separate reaper handles acknowledgment
+            tokio::spawn(async move {
+                // Long running task runs independently
+                println!("Started task: {}", message.payload.task_id);
+                tokio::time::sleep(Duration::from_secs(30)).await;
+                println!("Completed task: {}", message.payload.task_id);
+                // Acknowledgment could be handled by separate process here
+            });
+            Ok(())
+        }
+    ).await?;
+    
+    Ok(())
+}
+```
+
+### Manual Consume with Wait Time
+
+```rust
+use broccoli_queue::queue::{BroccoliQueue, ConsumeOptions};
+use std::time::Duration;
+
+async fn poll_with_wait() -> Result<(), Box<dyn std::error::Error>> {
+    let queue = BroccoliQueue::builder("redis://localhost:6379")
+        .build()
+        .await?;
+    
+    let consume_options = ConsumeOptions::builder()
+        .consume_wait(Duration::from_millis(50))  // Wait 50ms between tries
+        .build();
+    
+    loop {
+        match queue.try_consume::<String>("pending", Some(consume_options.clone())).await? {
+            Some(message) => {
+                println!("Got message: {}", message.payload);
+                // Manual acknowledgment or processing
+            }
+            None => {
+                println!("No message available");
+                // Continue polling with 50ms wait
+            }
+        }
+    }
+}
+```
+
+### Default Configuration Without Options
+
+```rust
+use broccoli_queue::queue::BroccoliQueue;
+use serde::{Serialize, Deserialize};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct WorkItem {
+    id: u32,
+    description: String,
+}
+
+async fn default_consume() -> Result<(), Box<dyn std::error::Error>> {
+    let queue = BroccoliQueue::builder("redis://localhost:6379")
+        .build()
+        .await?;
+    
+    // Use all defaults: manual ack, no fairness, no wait, auto ack after handler success
+    let work_item: WorkItem = queue
+        .consume("jobs", None)
+        .await?
+        .into_payload();
+    
+    println!("Got work: {} - {}", work_item.id, work_item.description);
+    
+    // Must manually acknowledge after processing
+    queue.acknowledge("jobs", broker_message).await?;
+    
+    Ok(())
+}
+```
+
+## Default Values
+
+When using `ConsumeOptions::default()` or creating without options:
+
+- `auto_ack`: `false` (manual acknowledgment required)
+- `fairness`: `None` (no fairness queue preference)
+- `consume_wait`: `None` (zero wait time)
+- `handler_ack`: `true` (automatically acknowledge after successful handler completion)
+
+## Important Notes
+
+<Warning>Auto-acknowledgment is irreversible. Once a message is auto-acknowledged, attempting manual acknowledgment or rejection will return an error.</Warning>
+
+<Note>Setting `handler_ack=false` in combination with `ConsumeOptions` on consume methods is useful for async processing patterns where acknowledgement is handled by a separate reaper process or delayed until processing completes.</Note>
+
+<Note>The `consume_wait` option enables proper cancellation of tight polling loops when `consume()` or `process_messages()` are run in `tokio::spawn` tasks, since tokio cannot abort CPU-bound infinite loops without await points.</Note>

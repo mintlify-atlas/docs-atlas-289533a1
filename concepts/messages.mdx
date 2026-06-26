@@ -1,0 +1,92 @@
+---
+title: "BrokerMessage<T> Payload Wrapper"
+sidebarTitle: "Messages"
+description: "BrokerMessage<T> wraps your typed payload with a unique UUID task_id, attempt counter, and optional disambiguator for fairness queue routing."
+---
+
+Every message that travels through a Broccoli backend is wrapped in `BrokerMessage<T>`, an envelope that augments your domain payload with the bookkeeping data the queue needs (UUID, retry counter, fairness tag). No data escapes the library without this wrapper.
+
+## Public Fields
+
+```rust
+pub struct BrokerMessage<T: Clone> {
+    pub task_id: uuid::Uuid,           // unique ID for this unit of work
+    pub payload: T,                     // application data
+    pub attempts: u8,                    // how many times this message has been processed
+    pub disambiguator: Option<String>,  // fairness grouping key (optional)
+}
+```
+
+`task_id` and `attempts` start with sensible defaults: a fresh V4 UUID and zero attempts. The payload carries whatever serialisable type you define, and the disambiguator is only required when you want [fair queuing](/guides/fairness).
+
+## Type Requirements
+
+The payload type `T` must be:
+
+- `Clone` – because the library keeps copies when shuffling messages between internal queues
+- `serde::Serialize` – for broker storage
+- `serde::de::DeserializeOwned` – to reconstruct your object on consumption
+
+```rust
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct EmailTask { to: String, subject: String }
+
+impl EmailTask {
+    // your own helper – builds BrokerMessage<EmailTask> for you
+    pub fn into_message(self, key: Option<String>) -> BrokerMessage<EmailTask> {
+        BrokerMessage::new(self, key)
+    }
+}
+```
+
+## Privacy of Internal Metadata
+
+`BrokerMessage` carries an internal metadata map (`HashMap<String, MetadataTypes>`). That field is **not** public API; you cannot access it directly and it is explicitly skipped during JSON serialisation so your payloads stay clean.
+
+```rust
+// the field is crate-visible only
+metadata: Option<HashMap<String, MetadataTypes>>,
+// skipped in serde
+#[serde(skip)]
+```
+
+## From/Into the Internal Type
+
+When a message is written to the broker it is mapped to the backend-agnostic `InternalBrokerMessage` (all string fields). These conversions live inside the broker layer; user code never touches them and they cannot fail unless your serialisation fails (in which case a run-time error is returned before anything hits the wire).
+
+## Disambiguator for Fairness
+
+The `disambiguator` field lets you group related messages so that every group gets a fair share of worker time:
+
+```rust
+BrokerMessage::new(big_job_data, Some(user_id.into()))
+```
+
+When fairness mode is active, consumers process **one message from each open group** in round-robin fashion rather than plain FIFO, ensuring a single busy user cannot starve the others.
+
+## Message Creation Pattern
+
+```rust
+let email_task = EmailTask { to, subject };
+let message = BrokerMessage::new(email_task, None);
+queue.publish("emails", None, &message, None).await?;
+```
+
+The library stamps a new UUID, zero attempts, and whatever disambiguator you provide. Publisher calls return the same envelope so you immediately obtain the `task_id` to correlate logs or metrics.
+
+## Access Inside a Handler
+
+```rust
+queue.process_messages::<EmailTask>("emails", None, None, |m| async move {
+    // m.task_id for tracing
+    // m.payload holds EmailTask
+    // m.attempts helps you decide on backoff time
+    if m.attempts > 3 {
+        info!("{} is stubborn, attempt {}", m.task_id, m.attempts);
+    }
+    send_email(&m.payload).await?;
+    Ok(())
+}).await?;
+```
+
+Attempts and fairness tags are read-only inside the handler; if you need to mutate something, copy the payload and rebuild a new message before publishing downstream.

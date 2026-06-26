@@ -1,0 +1,66 @@
+---
+title: "Installing Broccoli Queue"
+sidebarTitle: "Installation"
+description: "Add broccoli_queue to your Cargo.toml, choose a broker feature flag, and configure your connection pool for Redis, RabbitMQ, or SurrealDB."
+---
+
+Adding Broccoli to a Rust project is one line in `Cargo.toml`, but the library's feature flags control which message broker is compiled into your binary. Pick one or multiple backends; at minimum you must enable exactly one or compilation will fail.
+
+## Minimal dependency block
+
+The shortest path is to accept Redis as the default backend and use the current stable crate:
+
+```toml cargo.toml
+[dependencies]
+broccoli_queue = "0.4"
+tokio = { version = "1", features = ["full"] }
+serde = { version = "1", features = ["derive"] }
+```
+
+`broccoli_queue = "0.4"` automatically enables the `redis` feature; you can connect to any Redis-compatible server with no further configuration.
+
+## Available feature flags
+
+| Flag | Description | Enables | Default |
+|------|-------------|---------|---------|
+| `redis` | Redis message broker support | bb8-redis, redis | ✅ |
+| `rabbitmq` | RabbitMQ message broker support | lapin, deadpool-lapin, deadpool | ❌ |
+| `surrealdb` | SurrealDB message broker support | surrealdb, url | ❌ |
+| `management` | Queue-inspection APIs (`queue_status`, etc.) | derive_more | ❌ |
+<CodeGroup>
+```toml Redis – built by default
+[dependencies]
+broccoli_queue = "0.4"
+```
+```toml RabbitMQ – opt-in
+[dependencies]
+broccoli_queue = { version = "0.4", default-features = false, features = ["rabbitmq"] }
+```
+```toml SurrealDB – opt-in
+[dependencies]
+broccoli_queue = { version = "0.4", default-features = false, features = ["surrealdb"] }
+```
+</CodeGroup>
+<Tip>`default-features = false` is required when enabling a non-default broker; otherwise `redis` remains active and you link both backends.</Tip>
+
+## Multiple features
+
+If your CI pipeline or on-prem installations vary by broker, compile in every backend without runtime penalty—the actual broker is chosen from your URL at startup:
+
+```toml cargo.toml
+[dependencies]
+broccoli_queue = { version = "0.4", features = ["redis", "rabbitmq", "surrealdb", "management"] }
+```
+<Badge color="orange">Note</Badge> Enabling multiple backend features increases compile time and binary size but keeps the same runtime performance as a single-broker build. Only one broker is instantiated per `BroccoliQueue` instance.
+
+## Management feature
+
+The optional `management` flag unlocks inspection methods such as `queue.queue_status("jobs").await?`:
+
+<CodeGroup>
+```toml Enable management
+[dependencies]
+broccoli_queue = { version = "0.4", features = ["redis", "management"] }
+```
+</CodeGroup>
+See the [brokers/redis](/brokers/redis), [brokers/rabbitmq](/brokers/rabbitmq), and [brokers/surrealdb](/brokers/surrealdb) pages for broker-specific setup guides. Once dependencies are configured, head back to the [Quickstart](/quickstart) page to publish your first message.

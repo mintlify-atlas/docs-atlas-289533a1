@@ -1,0 +1,123 @@
+{
+  "projectType": "sdk-library",
+  "projectName": "Broccoli",
+  "projectDescription": "A robust async message queue library for Rust, supporting Redis, RabbitMQ, and SurrealDB backends — designed as a Rust alternative to Celery.",
+  "theme": "palm",
+  "primaryColor": "#4c4c54",
+  "lightColor": "#80a642",
+  "darkColor": "#33540d",
+  "navigation": {
+    "tabs": [
+      {
+        "tab": "Documentation",
+        "groups": [
+          {
+            "group": "Get Started",
+            "pages": [
+              "introduction",
+              "quickstart",
+              "installation"
+            ]
+          },
+          {
+            "group": "Core Concepts",
+            "pages": [
+              "concepts/queue",
+              "concepts/messages",
+              "concepts/brokers",
+              "concepts/retry-strategy"
+            ]
+          },
+          {
+            "group": "Guides",
+            "pages": [
+              "guides/publishing",
+              "guides/consuming",
+              "guides/scheduling",
+              "guides/fairness",
+              "guides/management"
+            ]
+          },
+          {
+            "group": "Broker Backends",
+            "pages": [
+              "brokers/redis",
+              "brokers/rabbitmq",
+              "brokers/surrealdb"
+            ]
+          }
+        ]
+      },
+      {
+        "tab": "API Reference",
+        "groups": [
+          {
+            "group": "Queue",
+            "pages": [
+              "api/broccoli-queue",
+              "api/queue-builder",
+              "api/publish-options",
+              "api/consume-options"
+            ]
+          },
+          {
+            "group": "Messages & Errors",
+            "pages": [
+              "api/broker-message",
+              "api/retry-strategy",
+              "api/errors"
+            ]
+          },
+          {
+            "group": "Management",
+            "pages": [
+              "api/management"
+            ]
+          }
+        ]
+      }
+    ]
+  },
+  "keyFeatures": [
+    "Async message publishing and consuming with Tokio",
+    "Redis, RabbitMQ, and SurrealDB broker backends",
+    "Configurable retry strategies for failed messages",
+    "Connection pooling via bb8 (Redis) and deadpool (RabbitMQ)",
+    "Type-safe message handling with Serde serialization",
+    "Batch publish and consume operations",
+    "Message scheduling with delay and TTL support",
+    "Fairness queuing via disambiguator-based routing",
+    "Manual and automatic message acknowledgment",
+    "Management API for queue status introspection",
+    "Concurrent message processing with configurable workers"
+  ],
+  "publicApiSurface": [
+    "BroccoliQueue::builder(broker_url)",
+    "BroccoliQueue::builder_with(db) [surrealdb feature]",
+    "BroccoliQueue::publish(topic, disambiguator, message, options)",
+    "BroccoliQueue::publish_batch(topic, disambiguator, messages, options)",
+    "BroccoliQueue::consume(topic, options)",
+    "BroccoliQueue::consume_batch(topic, batch_size, timeout, options)",
+    "BroccoliQueue::try_consume(topic, options)",
+    "BroccoliQueue::try_consume_batch(topic, batch_size, options)",
+    "BroccoliQueue::acknowledge(topic, message)",
+    "BroccoliQueue::reject(topic, message)",
+    "BroccoliQueue::cancel(topic, message_id)",
+    "BroccoliQueue::size(queue_name)",
+    "BroccoliQueue::process_messages(topic, concurrency, options, handler)",
+    "BroccoliQueue::process_messages_with_handlers(topic, concurrency, options, handler, on_success, on_error)",
+    "BroccoliQueue::queue_status(queue_name, disambiguator) [management feature]",
+    "BroccoliQueueBuilder::failed_message_retry_strategy(strategy)",
+    "BroccoliQueueBuilder::pool_connections(connections)",
+    "BroccoliQueueBuilder::enable_scheduling(bool)",
+    "RetryStrategy::new()",
+    "RetryStrategy::with_attempts(u8)",
+    "RetryStrategy::retry_failed(bool)",
+    "ConsumeOptions / ConsumeOptionsBuilder",
+    "PublishOptions / PublishOptionsBuilder",
+    "BrokerMessage<T> { task_id, payload, attempts, disambiguator }",
+    "BroccoliError (enum variants: Broker, Publish, Consume, Acknowledge, Reject, Cancel, Serialization, Redis, SurrealDB, Job, QueueStatus, ConnectionTimeout, NotImplemented)",
+    "QueueStatus { name, queue_type, size, processing, failed, disambiguator_count } [management feature]",
+    "QueueType { Main, Processing, Failed, Fairness } [management feature]"
+  ]
+}

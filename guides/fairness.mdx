@@ -1,0 +1,129 @@
+---
+title: "Fairness Queues: Per-Tenant Message Routing"
+sidebarTitle: "Fairness Queues"
+description: "Broccoli fairness queues route messages into per-disambiguator sub-queues, preventing any single producer from starving others in a shared multi-tenant queue."
+---
+
+In a shared queue, a single high-volume producer can flood the topic and delay messages from all other producers — a problem known as head-of-line blocking. Broccoli's fairness queuing feature solves this by routing messages from different producers into separate sub-queues, then consuming from each sub-queue in turn.
+
+## What Is a Disambiguator?
+
+A **disambiguator** is an arbitrary string you attach to a message at publish time — typically a tenant ID, user ID, or job class. Broccoli uses it to route the message into a dedicated sub-queue named `{topic}_{disambiguator}_queue`.
+
+When consuming with fairness enabled, Broccoli rotates across all active sub-queues so no single source dominates.
+
+<Note>
+Fairness queuing is currently supported by the **Redis broker only**.
+</Note>
+
+## Publishing with a Disambiguator
+
+Pass the disambiguator as the second argument to `publish` or `publish_batch`:
+
+```rust
+use broccoli_queue::queue::BroccoliQueue;
+use serde::{Serialize, Deserialize};
+
+#[derive(Clone, Serialize, Deserialize)]
+struct Job { id: String }
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let queue = BroccoliQueue::builder("redis://localhost:6379")
+        .pool_connections(10)
+        .build()
+        .await?;
+
+    // Route to tenant-specific sub-queues
+    queue.publish("jobs", Some("tenant-a".to_string()), &Job { id: "1".into() }, None).await?;
+    queue.publish("jobs", Some("tenant-b".to_string()), &Job { id: "2".into() }, None).await?;
+    queue.publish("jobs", Some("tenant-a".to_string()), &Job { id: "3".into() }, None).await?;
+
+    println!("Published to fairness sub-queues");
+    Ok(())
+}
+```
+
+Broccoli creates the following Redis keys automatically:
+- `jobs_tenant-a_queue` — pending messages for tenant-a
+- `jobs_tenant-a_processing` — messages being processed
+- `jobs_tenant-a_failed` — messages that exceeded retries
+
+## Consuming from Fairness Queues
+
+Enable fairness on `ConsumeOptions` so the consumer rotates across sub-queues:
+
+```rust
+use broccoli_queue::queue::{BroccoliQueue, ConsumeOptions};
+use broccoli_queue::brokers::broker::BrokerMessage;
+use serde::{Serialize, Deserialize};
+
+#[derive(Clone, Serialize, Deserialize)]
+struct Job { id: String }
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let queue = BroccoliQueue::builder("redis://localhost:6379")
+        .pool_connections(10)
+        .failed_message_retry_strategy(Default::default())
+        .build()
+        .await?;
+
+    let consume_opts = ConsumeOptions::builder()
+        .fairness(true)
+        .build();
+
+    queue.process_messages(
+        "jobs",
+        Some(4),
+        Some(consume_opts),
+        |msg: BrokerMessage<Job>| async move {
+            println!(
+                "Processing {} from {:?}",
+                msg.payload.id,
+                msg.disambiguator
+            );
+            Ok(())
+        },
+    ).await?;
+
+    Ok(())
+}
+```
+
+## Manual Consume with Fairness
+
+You can also use fairness with the manual consume API:
+
+```rust
+let opts = ConsumeOptions::builder().fairness(true).build();
+let msg = queue.consume::<Job>("jobs", Some(opts)).await?;
+println!("Disambiguator: {:?}", msg.disambiguator);
+queue.acknowledge("jobs", msg).await?;
+```
+
+## Checking Fairness Queue Status
+
+With the `management` feature enabled, you can inspect the status of a specific sub-queue by passing the disambiguator:
+
+```rust
+// Check a specific tenant's sub-queue
+let status = queue.queue_status("jobs".to_string(), Some("tenant-a".to_string())).await?;
+println!("tenant-a pending: {}", status.size);
+println!("tenant-a processing: {}", status.processing);
+
+// Check overall fairness queue (all sub-queues combined)
+let overall = queue.queue_status("jobs".to_string(), None).await?;
+println!("Total pending: {}", overall.size);
+println!("Active disambiguators: {:?}", overall.disambiguator_count);
+```
+
+See [Management API](/guides/management) for full details on queue inspection.
+
+<Warning>
+Avoid mixing fairness and non-fairness publishes to the same topic. If some messages are published without a disambiguator and others with one, the consuming behaviour is not well-defined — consumers with `fairness: true` will only see messages in sub-queues.
+</Warning>
+
+<Tip>
+Use meaningful, stable disambiguator strings such as tenant IDs or user IDs rather than random values. Unstable disambiguators create many ephemeral sub-queues that are difficult to monitor and clean up.
+</Tip>

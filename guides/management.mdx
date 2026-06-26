@@ -1,0 +1,120 @@
+---
+title: "Monitoring Queues with the Management API"
+sidebarTitle: "Management"
+description: "Enable the management feature flag to inspect queue depth, processing count, failed message count, and fairness disambiguator counts at runtime in Broccoli."
+---
+
+The Broccoli management API provides runtime visibility into your queues without needing to inspect the backing store directly. By enabling the `management` feature, you gain access to `queue_status()` — a method that returns the size of the pending, processing, and failed sub-queues for any named topic.
+
+## Enabling the Management Feature
+
+Add `management` to your feature list in `Cargo.toml`:
+
+```toml Cargo.toml
+# With Redis (default backend):
+broccoli_queue = { version = "0.4", features = ["management"] }
+
+# Or combined with a specific broker:
+broccoli_queue = { version = "0.4", features = ["redis", "management"] }
+```
+
+No code changes are needed beyond this — `queue_status()` becomes available on `BroccoliQueue` automatically.
+
+## Getting Queue Status
+
+Call `queue_status` with the topic name and an optional disambiguator:
+
+```rust
+use broccoli_queue::queue::BroccoliQueue;
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let queue = BroccoliQueue::builder("redis://localhost:6379")
+        .build()
+        .await?;
+
+    let status = queue.queue_status("jobs".to_string(), None).await?;
+
+    println!("Queue:      {}", status.name);
+    println!("Type:       {:?}", status.queue_type);
+    println!("Pending:    {}", status.size);
+    println!("Processing: {}", status.processing);
+    println!("Failed:     {}", status.failed);
+    Ok(())
+}
+```
+
+## QueueStatus Fields
+
+| Field | Type | Description |
+|---|---|---|
+| `name` | `String` | Topic name (or sub-queue name for fairness queues) |
+| `queue_type` | `QueueType` | Which kind of queue this status represents |
+| `size` | `usize` | Number of pending (unconsumed) messages |
+| `processing` | `usize` | Messages currently being processed |
+| `failed` | `usize` | Messages in the dead-letter queue |
+| `disambiguator_count` | `Option<usize>` | Number of active sub-queues (fairness queues only) |
+
+## QueueType Variants
+
+- **`Main`** — the primary pending queue (unfair topics)
+- **`Processing`** — messages currently being processed
+- **`Failed`** — messages that exhausted retries
+- **`Fairness`** — a fairness queue or sub-queue identified by a disambiguator
+
+## Inspecting Fairness Queues
+
+For fairness queues, pass `None` as the disambiguator to aggregate across all sub-queues:
+
+```rust
+// Aggregate stats across all tenant sub-queues
+let overall = queue.queue_status("jobs".to_string(), None).await?;
+println!("Total pending:      {}", overall.size);
+println!("Total processing:   {}", overall.processing);
+println!("Active tenants:     {:?}", overall.disambiguator_count);
+```
+
+Pass a specific disambiguator to scope the status to one sub-queue:
+
+```rust
+// Stats for tenant-a only
+let tenant_status = queue.queue_status(
+    "jobs".to_string(),
+    Some("tenant-a".to_string())
+).await?;
+println!("tenant-a pending: {}", tenant_status.size);
+```
+
+## Health Check Pattern
+
+Use `queue_status` in a health check endpoint to surface queue backlogs:
+
+```rust
+use broccoli_queue::{queue::BroccoliQueue, error::BroccoliError};
+
+async fn health_check(queue: &BroccoliQueue) -> Result<(), BroccoliError> {
+    let status = queue.queue_status("jobs".to_string(), None).await?;
+
+    if status.failed > 100 {
+        eprintln!("WARNING: {} failed messages in 'jobs' queue", status.failed);
+    }
+
+    if status.processing > 500 {
+        eprintln!("WARNING: {} messages stuck in processing", status.processing);
+    }
+
+    println!("Queue health OK: pending={}, processing={}, failed={}",
+        status.size, status.processing, status.failed);
+    Ok(())
+}
+```
+
+<Warning>
+Calling `queue_status` with an empty string as the queue name returns a `BroccoliError::QueueStatus` error. Always pass a non-empty topic name.
+</Warning>
+
+<Note>
+The management API is currently supported by the **Redis** and **RabbitMQ** brokers. SurrealDB has limited management support.
+</Note>
+
+For full API documentation including parameter types, see [Management API Reference](/api/management).

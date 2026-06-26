@@ -1,0 +1,96 @@
+---
+title: "BrokerMessage<T>: Message Wrapper Type Reference"
+sidebarTitle: "BrokerMessage"
+description: "BrokerMessage<T> wraps your payload with a UUID task_id, attempt counter, and optional disambiguator — the primary type received in all consume handlers."
+---
+
+BrokerMessage is the core message wrapper in Broccoli that encapsulates your typed payload along with essential metadata for message processing. Every message you publish or consume is automatically wrapped in this structure, providing tracking capabilities and retry context.
+
+## Struct Definition
+
+```rust
+pub struct BrokerMessage<T: Clone> {
+    pub task_id: uuid::Uuid,
+    pub payload: T,
+    pub attempts: u8,
+    pub disambiguator: Option<String>,
+}
+```
+
+## Fields
+
+<ResponseField name="task_id" type="uuid::Uuid" required>
+A unique identifier assigned to each message at publish time. This UUID ensures every message can be tracked throughout its lifecycle.
+</ResponseField>
+
+<ResponseField name="payload" type="T" required>
+Your typed message content. This is the actual data you want to process, wrapped with Broccoli's metadata.
+</ResponseField>
+
+<ResponseField name="attempts" type="u8" required>
+The number of processing attempts made on this message. Starts at 0 for the first delivery and increments with each retry.
+</ResponseField>
+
+<ResponseField name="disambiguator" type="Option<String>" required>
+An optional string used for fairness routing in Redis queues. When set, messages with the same disambiguator are distributed evenly across consumers.
+</ResponseField>
+
+## Constructor
+
+```rust
+BrokerMessage::new(payload, disambiguator)
+```
+
+Creates a new `BrokerMessage` with the provided payload and optional disambiguator. The task_id is automatically generated as a new UUID, and attempts is set to 0.
+
+## Type Constraints
+
+The generic type `T` must implement:
+- `Clone` - for message duplication during retries
+- `Serialize` - for serialization during broker transport
+- `DeserializeOwned` - for deserialization when consuming messages
+
+## Accessing Fields in Handlers
+
+In your message handler functions, you can access all public fields:
+
+```rust
+|msg: BrokerMessage<MyJob>| async move {
+    println!("task={} attempt={}", msg.task_id, msg.attempts);
+    process(msg.payload).await
+}
+```
+
+## Example Usage
+
+```rust
+use broccoli_queue::brokers::broker::BrokerMessage;
+use serde::{Serialize, Deserialize};
+
+#[derive(Clone, Serialize, Deserialize)]
+struct EmailJob {
+    to: String,
+    subject: String,
+    body: String,
+}
+
+// Handler using all public fields
+let handler = |msg: BrokerMessage<EmailJob>| async move {
+    println!("Processing email task={} attempt={}", msg.task_id, msg.attempts);
+    
+    match send_email(&msg.payload).await {
+        Ok(_) => {
+            println!("Successfully sent email to {}", msg.payload.to);
+            Ok(())
+        }
+        Err(e) => {
+            println!("Failed to send email on attempt {}: {}", msg.attempts, e);
+            Err(BroccoliError::Job(e.to_string()))
+        }
+    }
+};
+```
+
+<Note>
+The `metadata` field exists in the source code but is marked as internal with `pub(crate)` visibility and is not accessible to users.
+</Note>

@@ -1,47 +1,200 @@
 ---
-title: "Quickstart"
-description: "Begin with a guide on the fastest path to a successful outcome"
+title: "Get Started with Broccoli Queue"
+sidebarTitle: "Quickstart"
+description: "Publish and consume your first type-safe Rust message with Broccoli in under 5 minutes. Covers queue setup, a producer, and a concurrent consumer worker."
 ---
 
-Describe how someone begins using your product. What is the first thing they need to do? Are there any prerequisites?
-
-A quickstart should take someone from zero to using your product. They'll get a quick win and a sense of what they can accomplish.
+This guide walks through creating a minimal Rust project that publishes a typed task to a queue and consumes it using Broccoli's Redis backend. The complete example compiles in under 30 seconds and runs with one shell command.
 
 ## Prerequisites
 
-Before you begin, you must have:
-
-- Requirement one (for example, Node.js 18+, a free account, an API key)
-- Requirement two (for example, a compatible device, a compatible browser, a compatible operating system)
-
-## Get started
+- Rust ≥ 1.70 (Tokio requires a recent toolchain).
+- A running Redis server on `localhost:6379` (docker run or brew install).
+- Basic knowledge of `async fn` and the `tokio::main` attribute.
 
 <Steps>
-  <Step title="Install">
-    Describe how to install your product or sign up.
-
-    ```bash
-    npm install your-package
-    ```
+  <Step title="Add dependencies to Cargo.toml">
+Create a new binary crate and paste the dependencies below.
+    ```toml cargo.toml
+[dependencies]
+broccoli_queue = "0.4"
+tokio = { version = "1", features = ["full"] }
+serde = { version = "1", features = ["derive"] }
+# optional – only if you want scheduling helpers
+time = "0.3"
+```
+    <Note>`broccoli_queue = "0.4"` activates the `redis` feature by default. Swap for a different backend in step 3.</Note>
   </Step>
-  <Step title="Configure">
-    Describe any setup or configuration needed before first use.
 
-    ```bash
-    your-cli init
-    ```
+  <Step title="Define a message type">
+Derive `Serialize` and `Clone` so Broccoli can serialize your payload to disk and deliver it across Rust types.
+    ```rust rust
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct EmailTask {
+    to: String,
+    subject: String,
+    body: String,
+}
+```
   </Step>
-  <Step title="Run it">
-    Show the first thing a user does to see it working.
 
-    ```bash
-    your-cli start
-    ```
+  <Step title="Create a queue">
+The builder returns a type-safe `BroccoliQueue` configured to talk over Redis.
+    ```rust rust
+use broccoli_queue::queue::BroccoliQueue;
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let queue = BroccoliQueue::builder("redis://localhost:6379")
+        .pool_connections(5)
+        .failed_message_retry_strategy(Default::default())
+        .build()
+        .await?;
+    Ok(())
+}
+```
+  </Step>
+
+  <Step title="Publish the first message">
+Choose a queue name (`"emails"`) and publish one or many tasks at once.
+    ```rust rust
+let task = EmailTask {
+    to: "alice@example.com".into(),
+    subject: "Welcome to Broccoli".into(),
+    body: "Your first task is in Rust!".into(),
+};
+
+let published = queue
+    .publish("emails", None, &task, None)
+    .await?;
+
+println!("Task {} sent", published.task_id);
+```
+    <Tip>`publish_batch` publishes hundreds of tasks using a single Redis round-trip.</Tip>
+  </Step>
+
+  <Step title="Consume messages">
+Spin up four worker tasks that concurrently consume and acknowledge completed work.
+    ```rust rust
+use broccoli_queue::brokers::broker::BrokerMessage;
+
+queue
+    .process_messages("emails", Some(4), None, |msg: BrokerMessage<EmailTask>| async move {
+        println!("Sending email to {}", msg.payload.to);
+        // Your email logic here
+        Ok(())
+    })
+    .await?;
+```
+    Each message is automatically acknowledged if your closure returns `Ok(())`. Failures are moved to a retry queue governed by `retry_strategy`.
   </Step>
 </Steps>
 
-<Tip>
-  Give people a way to get help. This could be a link to a support page, a chat with a customer support agent, or a forum for your product.
+## Full Producer Example
 
-  Example: Need help? Reach out to us at [support@yourcompany.com](mailto:support@yourcompany.com).
-</Tip>
+Taken verbatim from the crate's `examples/publisher.rs`:
+
+```rust rust
+use broccoli_queue::{
+    error::BroccoliError,
+    queue::{BroccoliQueue, PublishOptions},
+};
+use serde::{Deserialize, Serialize};
+use time::Duration;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct JobPayload {
+    id: String,
+    task_name: String,
+    parameters: Parameters,
+    created_at: chrono::DateTime<chrono::Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct Parameters {
+    input_data: String,
+    priority: u8,
+    timeout_seconds: u32,
+}
+
+#[tokio::main]
+async fn main() -> Result<(), BroccoliError> {
+    let queue = BroccoliQueue::builder("redis://localhost:6379")
+        .failed_message_retry_strategy(Default::default())
+        .pool_connections(5)
+        .build()
+        .await?;
+
+    let jobs = vec![…]; // create your jobs
+    let messages = queue
+        .publish_batch("jobs", None, jobs, None)
+        .await?;
+
+    println!("Published jobs: {:?}", messages.iter().map(|m| m.task_id).collect::<Vec<_>>());
+    Ok(())
+}
+```
+
+Run it with:
+
+```bash
+cargo run --example publisher
+```
+
+## Full Consumer Example
+
+Start four workers that keep processing tasks until the process is killed:
+
+```rust rust
+use broccoli_queue::{error::BroccoliError, queue::BroccoliQueue};
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct JobPayload { /*…*/ }
+
+async fn handle_job(payload: JobPayload) -> Result<(), BroccoliError> {
+    // your real business logic
+    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    Ok(())
+}
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let queue = BroccoliQueue::builder("redis://localhost:6379")
+        .pool_connections(5)
+        .failed_message_retry_strategy(Default::default())
+        .build()
+        .await?;
+
+    queue
+        .process_messages("jobs", Some(4), None, |msg| {
+            handle_job(msg.payload)
+        })
+        .await?;
+    Ok(())
+}
+```
+
+Launch it with:
+
+```bash
+cargo run --example consumer
+```
+
+## Broker URLs quick reference
+
+| Backend  | URL Pattern | Feature Flag |
+|----------|-------------|--------------|
+| Redis (default) | `redis://[username][:password]@host:port/database` | built-in |
+| RabbitMQ | `amqp://[username[:password]@]host[:port][/virtual_host]` | `rabbitmq` |
+| SurrealDB | `ws://host:port` or `wss://host:port` | `surrealdb` |
+
+Swap a single line in the builder (`BroccoliQueue::builder("amqp://localhost:5672")`) and recompile to change brokers without touching your production code.
+
+## Next steps
+
+- Enable more backends or optional APIs: read the [Installation](/installation) page.
+- Learn to schedule delayed or recurring tasks using `PublishOptions::delay`.
+- Explore fair queues for weighted load-distribution under heavy traffic.

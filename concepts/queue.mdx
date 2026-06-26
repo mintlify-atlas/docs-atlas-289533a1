@@ -1,0 +1,100 @@
+---
+title: "BroccoliQueue Core Functions & Message Flow"
+sidebarTitle: "Queue"
+description: "BroccoliQueue is the main interface for publishing, consuming, and processing messages with Redis, RabbitMQ, or SurrealDB backends."
+---
+
+BroccoliQueue is a Rust async message-queue library built around the `BroccoliQueue` struct, a thin wrapper over pluggable Redis, RabbitMQ, and SurrealDB backends. It unifies connection pooling, retry-handling, and message lifecycle tracking behind a single API so you can swap brokers without touching application code.
+
+## Architecture in a Nutshell
+
+Under the hood BroccoliQueue manages:
+
+- **Connection pool** – keeps broker sockets alive and shareable across tasks
+- **Processing queue** – holds messages currently being worked on by consumers (`{topic}_processing`)
+- **Failed queue** – collects messages that have exhausted their retry allowance (`{topic}_failed`)
+
+Publishing a message serialises it to JSON, stores it in the backend, bumps the internal attempt counter, and returns the enriched `BrokerMessage<T>` to the caller.
+
+## Creating a Queue
+
+Every queue starts with a builder. Pass a broker URI and tweak optional knobs such as retry strategy or pool size:
+
+```rust
+use broccoli_queue::queue::{BroccoliQueue, RetryStrategy};
+
+let queue = BroccoliQueue::builder("redis://localhost:6379")
+    .pool_connections(10)
+    .failed_message_retry_strategy(RetryStrategy::new())
+    .build()
+    .await?;
+```
+
+The URI scheme chooses which backend driver is loaded at runtime:
+
+- `redis://` or `rediss://` → Redis driver
+- `amqp://` or `amqps://` → RabbitMQ driver  
+- `ws://`, `wss://` or `mem://` → SurrealDB driver
+
+## Message Lifecycle
+
+1. **Publish** – message lands in the topic’s main queue
+2. **Consume** – message atomically moves to the processing queue while the consumer works on it
+3. **Acknowledge** – consumer signals success; message is deleted from the processing queue
+4. **Reject** – consumer signals failure; retry logic decides whether to re-queue or to move the message to the failed queue
+5. **Failed** – once retries are exhausted the message is parked in `{topic}_failed` for manual inspection
+
+The separation of *consume* and *acknowledge* gives applications **at-least-once** semantics and lets you roll your own workflow around **at-most-once** should you need tighter guarantees.
+
+## Processing Messages the High-Level Way
+
+Spin up concurrent workers and let the library take care of acknowledgements and retries:
+
+```rust
+queue
+    .process_messages::<Job>("jobs", Some(20), None, |job: BrokerMessage<Job>| async move {
+        send_email(&job.payload).await?;
+        Ok(())
+    })
+    .await?;
+```
+
+Messages are processed in parallel up to the requested concurrency cap; successful handlers automatically **acknowledge**, failing handlers **reject**.
+
+## Manual Lifecycle Management
+
+When you need full control, drive the loop yourself:
+
+```rust
+loop {
+    let msg = queue.consume::<Job>("jobs", None).await?;
+    match work(&msg.payload).await {
+        Ok(_) => queue.acknowledge("jobs", msg).await?,
+        Err(_) => queue.reject("jobs", msg).await?,
+    }
+}
+```
+
+## Queue Naming Conventions
+
+Broccoli keeps three Redis keys per topic under the hood:
+
+- `{topic}` – messages waiting to be picked up
+- `{topic}_processing` – messages currently being worked on
+- `{topic}_failed` – messages that have burned through their retry allowance
+
+When fairness queuing is enabled, the library also creates a sub-queue per disambiguator value (e.g. `email_jobs::user_123`).
+
+## Controlling Concurrency
+
+Spin up as many (or as few) workers as you need:
+
+```rust
+// Unbounded workers
+queue.process_messages::<Job>("jobs", None, None, handler).await?;
+
+// Exactly 20 concurrent futures  
+queue.process_messages::<Job>("jobs", Some(20), None, handler).await?;
+```
+
+Broccoli spawns every handler in its own Tokio task; messages sharing the same disambiguator are delivered in order when fairness mode is on.

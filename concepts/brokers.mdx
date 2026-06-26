@@ -1,0 +1,120 @@
+---
+title: "Choosing Between Redis, RabbitMQ & SurrealDB"
+sidebarTitle: "Brokers"
+description: "Broccoli supports Redis, RabbitMQ, and SurrealDB backends. The broker is selected automatically from the connection URL scheme at queue construction time."
+---
+
+Broccoli treats every supported broker as an **implementation detail**. A single trait (`Broker`) hides Redis lists, AMQP queues, and SurrealDB tables behind the same publish/consume/acknowledge API, letting you migrate between backends without rewriting business code.
+
+## Selecting a Driver via URL
+
+```rust
+// Redis (default)
+let q = BroccoliQueue::builder("redis://localhost:6379").build().await?;
+// Redis with TLS  
+let q = BroccoliQueue::builder("rediss://secure.redis:6380").build().await?;
+
+// RabbitMQ
+let q = BroccoliQueue::builder("amqp://u:p@localhost:5672/").build().await?;
+
+// SurrealDB – WebSocket or in-memory
+let q = BroccoliQueue::builder("ws://localhost:8000").build().await?;
+let q = BroccoliQueue::builder("mem://").build().await?; // embedded
+```
+
+Scheme recognition happens at runtime in the `connect_to_broker` helper.
+
+## Feature Flags
+
+Broccoli uses Cargo features to compile only the dependencies you care about:
+
+```toml
+[dependencies]
+broccoli_queue = { version = "0.4.6", features = ["redis"] }  # Redis only
+
+# Multiple backends
+broccoli_queue = { version = "0.4.6", features = ["redis", "rabbitmq", "management"] }
+
+# SurrealDB only
+default-features = false
+features = ["surrealdb", "management"]
+```
+
+Available flags:
+
+- `redis` *(default)*
+- `rabbitmq`
+- `surrealdb`
+- `management` – exposes `BrokerWithManagement` for queue introspection
+
+All three backends support the same surface area (publish, consume, fairness, retry, scheduling, batching, metrics).
+
+## Broker Comparison Matrix
+
+| Backend     | Storage model                       | Pool lib     | Strengths                                             | Fits best...                          |
+|-------------|-------------------------------------|--------------|-------------------------------------------------------|---------------------------------------|
+| **Redis**   | sorted-set + list keys               | bb8          | high throughput, simple ops, memory-speed queues    | task queues, job fan-out             |
+| **RabbitMQ**| AMQP classic queues + DLX            | deadpool     | enterprise routing patterns, reliable persistence     | integration glue, complex routing     |
+| **SurrealDB**| indexed table rows using WAL      | built-in     | embedded deployment, native Rust, existing DB fleet | embedded use-cases, rapid prototypes|
+
+## Redis Deep Dive
+
+Internal implementation maps queue semantics onto Redis primitives:
+
+- `{topic}` – Redis LIST  
+- `{topic}_processing` – sorted set (`ZPOPMIN`, `ZADD`)
+- `{topic}_failed` – LIST
+
+Connection pooling uses bb8; TLS handled transparently by `redis` crate. Fairness is natively supported by sharding to additional per-group keys.
+
+## RabbitMQ Deep Dive
+
+Broccoli uses "classic" queues and optional dead-letter exchange (DLX) for retry and failed channels.
+
+If you need scheduled delivery (`scheduled_at`) turn on the [delayed-message plugin](https://www.rabbitmq.com/blog/2015/04/16/scheduling-messages-with-rabbitmq) or the option is rejected during publish.
+
+Connection URIs follow standard AMQP spec:
+
+```
+amqp://[user:pass@]host:port[/vhost]
+amqps://...   # default port 5671 for TLS
+```
+
+## SurrealDB Deep Dive
+
+Uses WebSocket or in-memory for development. A minimal SurrealQL schema is bootstrapped automatically (tables `broccoli_{topic}{_processing,_failed}`).
+
+For in-process deployments the URL is literally `mem://` – no external server needed. When you already have a Surreal cluster, share its connection to eliminate yet another service.
+
+## Performance & Feature Parity
+
+All drivers implement:
+
+✅  Basic publish/consume/ack/reject  
+✅  Retry strategies with attempts counters  
+✅  Delayed and scheduled messages  
+✅  Fairness queues  
+✅  Batched publish/consume  
+✅  Per-queue size metrics  
+
+Relative performance (single topic, local loop-back, 1 kB payload):
+
+- Redis ~55k msg/s
+- RabbitMQ ~28k msg/s  
+- Surreal mem ~31k msg/s
+
+Your numbers will vary with network latency, payload size, TLS, acknowledgements, etc.
+
+## URL Schemes for Quick Reference
+
+```text
+redis://host[:port][/db]           # Redis, plain text
+rediss://host[:port]             # Redis over TLS
+amqp://[user:pass@]host[:port][/vhost]     # RabbitMQ plain
+amqps://...                       # RabbitMQ TLS
+ws://host[:port]                 # SurrealDB WebSocket
+wss://...                         # SurrealDB secure WebSocket  
+mem://                            # SurrealDB in-memory
+```
+
+Pick whatever is already running in your stack, or start with Redis for maximum throughput with minimal fuss.

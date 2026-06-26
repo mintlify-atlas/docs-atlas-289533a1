@@ -1,0 +1,156 @@
+---
+title: "Redis as Broccoli Message Broker"
+sidebarTitle: "Redis"
+description: "Redis is the default Broccoli broker backend, using sorted sets for priority queuing and a bb8 connection pool for high async throughput and low latency."
+---
+
+Redis is the default and most mature backend for Broccoli, offering excellent performance and reliability for production workloads. It leverages Redis's sorted sets to implement priority queuing with fair scheduling across multiple consumers.
+
+## Feature Flag
+
+Redis support is enabled by default through the `redis` feature flag:
+
+<CodeGroup>
+```toml Default (Redis enabled)
+[dependencies]
+broccoli_queue = "0.4"
+```
+
+```toml Explicit Redis
+[dependencies]
+broccoli_queue = { version = "0.4", features = ["redis"] }
+```
+</CodeGroup>
+
+## Connection URL
+
+Connect to Redis using standard Redis URL formats:
+
+```rust
+use broccoli_queue::BroccoliQueue;
+
+let queue = BroccoliQueue::builder("redis://localhost:6379")
+    .build()
+    .await?;
+```
+
+**Supported URL formats:**
+- `redis://host:port` - Standard connection
+- `rediss://host:port` - TLS-encrypted connection
+- `redis://username:password@host:port` - With authentication
+
+## Connection Pool
+
+Redis backend uses [bb8-redis](https://docs.rs/bb8-redis/) for efficient connection pooling:
+
+- **Default pool size:** 10 connections
+- **Connection timeout:** 2 seconds
+- **Pool size configuration:**
+
+```rust
+let queue = BroccoliQueue::builder("redis://localhost:6379")
+    .pool_connections(20)  // Increase pool size
+    .build()
+    .await?;
+```
+
+## Internal Queue Structure
+
+Redis backend organizes messages using specialized data structures:
+
+### Main Queue Storage
+- **Queue:** Sorted set `{topic}` scored by `timestamp + priority`
+- **Processing:** List `{topic}_processing`
+- **Failed:** List `{topic}_failed`
+- **Fairness:** Set `{topic}_fairness_set` and list `{topic}_fairness_round_robin`
+
+### Fairness Queues
+When using queue disambiguators for fair scheduling:
+- **Queue:** `{topic}_{disambiguator}_queue`
+- **Processing:** `{topic}_{disambiguator}_processing`
+- **Failed:** `{topic}_{disambiguator}_failed`
+
+<Note>
+Requires Redis 6+ for best compatibility with modern Redis features.
+</Note>
+
+## Priority System
+
+Messages support 5 priority levels (1-5), where lower numbers indicate higher priority:
+
+```rust
+queue.publish("tasks", None, &task_payload, Some(PublishOptions {
+    priority: Some(1),  // Highest priority
+    ..Default::default()
+}))
+.await?;
+```
+
+- **Priority 1:** Highest priority (processed first)
+- **Priority 5:** Lowest priority (default)
+- **Sorted by:** Priority × nanosecond timestamp
+- **Result:** Higher priority messages are dequeued first
+
+## Management Support
+
+Full management operations are supported with the `management` feature:
+
+<CodeGroup>
+```toml Cargo.toml
+[dependencies]
+broccoli_queue = { version = "0.4", features = ["redis", "management"] }
+```
+
+```rust
+// Check queue size
+let sizes = queue.size("tasks").await?;
+println!("Queue size: {:?}", sizes);
+
+// Cancel a message
+queue.cancel("tasks", message_id).await?;
+```
+</CodeGroup>
+
+## Complete Example
+
+```rust
+use broccoli_queue::queue::{BroccoliQueue, PublishOptions, ConsumeOptions};
+use broccoli_queue::brokers::broker::BrokerMessage;
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct TaskPayload {
+    name: String,
+    priority: u8,
+}
+
+async fn redis_example() -> Result<(), Box<dyn std::error::Error>> {
+    // Build with custom configuration
+    let queue = BroccoliQueue::builder("redis://localhost:6379")
+        .pool_connections(15)
+        .failed_message_retry_strategy(Default::default())
+        .build()
+        .await?;
+
+    // Publish high-priority message
+    let task = TaskPayload {
+        name: "User registration email".to_string(),
+        priority: 2,
+    };
+    
+    let message = queue.publish("notifications", None, &task, Some(PublishOptions {
+        priority: Some(2),
+        ..Default::default()
+    }))
+    .await?;
+
+    // Consume with acknowledgment
+    let message: BrokerMessage<TaskPayload> = queue.consume("notifications", None).await?;
+    println!("Processing: {:?} (priority: {})", message.payload.name, message.priority);
+    
+    // Acknowledge completion
+    queue.acknowledge("notifications", message).await?;
+    
+    Ok(())
+}
+```

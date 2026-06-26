@@ -1,0 +1,149 @@
+---
+title: "BroccoliQueueBuilder: Queue Configuration API"
+sidebarTitle: "Queue Builder"
+description: "BroccoliQueueBuilder configures connection pool size, retry strategy, scheduling support, and broker URL before building a BroccoliQueue instance."
+---
+
+The `BroccoliQueueBuilder` provides a fluent interface for configuring queue parameters before creating a `BroccoliQueue` instance. This is the only way to construct queues with proper configuration for your specific use case.
+
+## Constructor Methods
+
+### `new(broker_url)` — `BroccoliQueue::builder(url)`
+
+Creates a new builder instance with the specified broker connection URL.
+
+<ParamField body="broker_url" type="&str" required>
+  Connection string to the message broker (e.g., "redis://localhost:6379", "amqp://guest:guest@localhost:5672")
+</ParamField>
+
+<ParamField body="returns" type="BroccoliQueueBuilder">
+  New builder instance configured with the broker URL
+</ParamField>
+
+### `new_with_surrealdb(db)` — `BroccoliQueue::builder_with(db)` (surrealdb feature)
+
+Creates a new builder that reuses an existing SurrealDB connection instead of opening a new broker connection.
+
+<ParamField body="db" type="surrealdb::Surreal<surrealdb::engine::any::Any>" required>
+  Existing SurrealDB database connection to reuse
+</ParamField>
+
+<ParamField body="returns" type="BroccoliQueueBuilder">
+  New builder instance configured for the existing database
+</ParamField>
+
+<Note>Only available when compiled with the `surrealdb` feature enabled.</Note>
+
+## Configuration Methods
+
+### `.pool_connections(connections: u8)` → Self
+
+Sets the number of connections maintained in the connection pool. Higher values support more concurrent operations but use more resources.
+
+<ParamField body="connections" type="u8" required>
+  Number of connections in the pool (default: 10)
+</ParamField>
+
+<ParamField body="returns" type="BroccoliQueueBuilder">
+  Self for method chaining
+</ParamField>
+
+### `.failed_message_retry_strategy(strategy: RetryStrategy)` → Self
+
+Configures retry handling for failed messages, setting retry limits and whether retries should be attempted at all.
+
+<ParamField body="strategy" type="RetryStrategy" required>
+  Retry configuration including maximum attempts and whether to enable retries
+</ParamField>
+
+<ParamField body="returns" type="BroccoliQueueBuilder">
+  Self for method chaining
+</ParamField>
+
+### `.enable_scheduling(enable_scheduling: bool)` → Self
+
+Enables or disables message scheduling support. When enabled, messages can be published with delays or scheduled delivery times.
+
+<ParamField body="enable_scheduling" type="bool" required>
+  Whether to enable message scheduling. Default: false
+</ParamField>
+
+<ParamField body="returns" type="BroccoliQueueBuilder">
+  Self for method chaining
+</ParamField>
+
+<Warning>
+  If you enable scheduling with RabbitMQ, you must install the delayed-exchange plugin:  
+  [https://www.rabbitmq.com/blog/2015/04/16/scheduling-messages-with-rabbitmq](https://www.rabbitmq.com/blog/2015/04/16/scheduling-messages-with-rabbitmq)
+</Warning>
+
+### `.build()` → `Result<BroccoliQueue, BroccoliError>`
+
+Builds a configured `BroccoliQueue` instance with all specified options. This is the final method call that performs the actual queue construction.
+
+<ParamField body="returns" type="Result<BroccoliQueue, BroccoliError>">
+  Fully configured `BroccoliQueue` or error if connection fails
+</ParamField>
+
+<Warning>This method performs network operations and may fail if the broker is unreachable.</Warning>
+
+## Complete Configuration Example
+
+```rust
+use broccoli_queue::queue::{BroccoliQueue, RetryStrategy};
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // Configure retry strategy: 5 attempts for failed messages
+    let retry_strategy = RetryStrategy::new()
+        .retry_failed(true)           // Enable message retries
+        .with_attempts(5);            // Max 5 retry attempts per message
+
+    let queue = BroccoliQueue::builder("redis://localhost:6379")
+        .pool_connections(20)                    // 20 connection pool size for high-throughput
+        .failed_message_retry_strategy(retry_strategy)
+        .enable_scheduling(true)                   // Enable scheduled message support
+        .build()
+        .await?;
+
+    // Queue is ready to use
+    Ok(())
+}
+```
+
+## Minimal Configuration Example
+
+For simple use cases with default settings:
+
+```rust
+use broccoli_queue::queue::BroccoliQueue;
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // Minimal setup using defaults
+    let queue = BroccoliQueue::builder("redis://localhost:6379")
+        .build()
+        .await?;
+
+    // Queue has default retry strategy (3 attempts), connection pool (10), no scheduling
+    Ok(())
+}
+```
+
+## RetryStrategy Configuration
+
+The failed message retry strategy is set via the `RetryStrategy` struct with these methods:
+
+- `RetryStrategy::new()` - Creates default retry enabled with 3 attempts
+- `.retry_failed(bool)` - Enable/disable message retries
+- `.with_attempts(u8)` - Set maximum retry attempts
+
+Default behavior retries failed messages up to 3 times before moving them to the failed queue.
+
+## Error Handling
+
+The `build()` method may fail with:
+
+- `BroccoliError::Broker` - Connection failures, authentication issues
+- `BroccoliError::ConnectionTimeout` - Broker unreachable after retry attempts
+- Platform-specific errors like `BroccoliError::Redis` or `BroccoliError::SurrealDB`

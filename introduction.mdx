@@ -1,0 +1,50 @@
+---
+title: "Broccoli: Async Message Queue Library"
+sidebarTitle: "Introduction"
+description: "Broccoli is a simple, fast, and reliable job queue for Rust. Tokio-based async message queue with Redis, RabbitMQ, and SurrealDB backends."
+---
+
+Broccoli is a robust async message queue library for Rust that provides a familiar, Celery-inspired API for distributed task processing. Built on Tokio and designed with type safety in mind, Broccoli lets you publish and consume messages across Redis, RabbitMQ, and SurrealDB backends without sacrificing Rust's performance guarantees or compiler-enforced correctness.
+
+<CardGroup cols={2}>
+  <Card title="Async Processing" icon="play">
+    Leverage Tokio's async runtime to handle thousands of concurrent tasks without blocking threads or wasting memory.
+  </Card>
+  <Card title="Multiple Backends" icon="server">
+    Deploy to Redis (default), RabbitMQ, or SurrealDB by flipping a Cargo feature flag—no code changes required.
+  </Card>
+  <Card title="Type-safe Messages" icon="shield-check">
+    Serialize and deserialize any `Serialize + DeserializeOwned` type; the compiler verifies message contracts at build time.
+  </Card>
+  <Card title="Configurable Retries" icon="rotate-right">
+    Set per-queue retry limits, delays, and TTLs through `PublishOptions` to survive transient failures.
+  </Card>
+  <Card title="Message Scheduling" icon="clock">
+    Defer work with millisecond precision using `delay` or `scheduled_at`—ideal for cron-style workflows.
+  </Card>
+  <Card title="Fairness Queues" icon="balance-scale">
+    Distribute load evenly across consumers with Redis-based weighted round-robin, preventing starvation.
+  </Card>
+  <Card title="Batch Operations" icon="layers">
+    Publish or acknowledge hundreds of messages in one round-trip with `publish_batch` and `acknowledge_batch`.
+  </Card>
+  <Card title="Management API" icon="chart-bar">
+    Inspect queue depth, consumer lag, and failed-message counts when the `management` feature is enabled.
+  </Card>
+</CardGroup>
+
+## Project Types & Use-cases
+
+Broccoli excels anywhere you would reach for Celery, but want Rust's speed and safety:
+
+- **Micro-service background jobs** – image resizing, PDF rendering, or ETL pipelines.
+- **Webhook or SMS fan-out** – publish a single event to dozens of downstream services.
+- **Game-server tick or lobby heartbeat** – schedule 60 Hz logic without stalling gameplay.
+- **Periodic cron replacements** – replace fragile crontab entries with durable delayed tasks.
+- **Fair work queues** – guarantee that bursty traffic never starves low-priority consumers.
+
+Ready to ship your first task? Read the [Quickstart](/quickstart) guide in under five minutes, or jump to the [Installation](/installation) page to add Broccoli to an existing Rust project.
+
+<Note>
+  Broccoli is published on crates.io as `broccoli_queue`. When searching Rust doc sites or reviewing `Cargo.lock`, look for that canonical name.
+</Note>

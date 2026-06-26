@@ -1,0 +1,187 @@
+---
+title: "Management API: Queue Status and Introspection"
+sidebarTitle: "Management"
+description: "The management feature enables runtime queue inspection via queue_status(), returning pending, processing, and failed message counts for any named queue."
+---
+
+The management feature provides powerful runtime introspection capabilities for monitoring and debugging your message queues. By exposing detailed queue statistics including pending messages, processing messages, and failed message counts, you can gain insights into queue health, message flow patterns, and system performance.
+
+<Note>
+This feature requires the `management` feature flag. Add `features = ["management"]` to your broccoli dependency or enable it in your cargo features.
+</Note>
+
+## Enabling the Management Feature
+
+Add the management feature to your `Cargo.toml`:
+
+```toml
+[dependencies]
+broccoli_queue = { version = "0.4", features = ["management"] }
+
+# Or with a specific broker:
+broccoli_queue = { version = "0.4", features = ["redis", "management"] }
+```
+
+## BroccoliQueue::queue_status() Method
+
+Get detailed statistics for any queue by name.
+
+```rust
+pub async fn queue_status(
+    &self,
+    queue_name: String,
+    disambiguator: Option<String>
+) -> Result<QueueStatus, BroccoliError>
+```
+
+<ParamField path="queue_name" type="String" required>
+The name of the queue to inspect. Must not be empty - an empty string returns `BroccoliError::QueueStatus`.
+</ParamField>
+
+<ParamField path="disambiguator" type="Option<String>" required>
+Scope the query to a specific fairness sub-queue. When `None`, returns aggregated statistics for the entire queue. Use a specific disambiguator string to get stats for that tenant/category.
+</ParamField>
+
+<Note>
+The `queue_name` parameter cannot be empty. The Redis implementation specifically checks for empty strings to prevent expensive global Redis key scans that could impact performance.
+</Note>
+
+## QueueStatus Struct
+
+Detailed statistics for a queue or sub-queue.
+
+<ResponseField name="name" type="String">
+Name of the queue. For fairness sub-queues, this includes the disambiguator suffix (e.g., "jobs_tenant-a").
+</ResponseField>
+
+<ResponseField name="queue_type" type="QueueType">
+The type of queue - determines where messages are counted (main pending queue, processing queue, failed queue, or fairness sub-queue).
+</ResponseField>
+
+<ResponseField name="size" type="usize">
+Number of pending messages waiting to be processed.
+</ResponseField>
+
+<ResponseField name="processing" type="usize">
+Messages currently being processed by active consumers.
+</ResponseField>
+
+<ResponseField name="failed" type="usize">
+Messages in the dead-letter queue that exceeded their retry limit.
+</ResponseField>
+
+<ResponseField name="disambiguator_count" type="Option<usize>">
+For fairness queues, the number of active disambiguators currently in use.
+</ResponseField>
+
+## QueueType Enum
+
+
+<ParamField path="Main" type="QueueType::Main">
+The primary pending queue containing messages waiting to be processed.
+</ParamField>
+
+<ParamField path="Processing" type="QueueType::Processing">
+Messages currently being processed by active consumers.
+</ParamField>
+
+<ParamField path="Failed" type="QueueType::Failed">
+Messages that exceeded their retry limit and are now in the dead-letter queue.
+</ParamField>
+
+<ParamField path="Fairness" type="QueueType::Fairness">
+A fairness sub-queue identified by a disambiguator string.
+</ParamField>
+
+## Examples
+
+### Basic Queue Status Check
+
+Inspect the overall status of a regular queue:
+
+```rust
+use broccoli_queue::queue::BroccoliQueue;
+
+let queue = BroccoliQueue::builder("redis://localhost:6379")
+    .build()
+    .await?;
+
+// Check overall queue status
+let status = queue.queue_status("jobs".to_string(), None).await?;
+println!("Queue: {}", status.name);
+println!("Pending: {}", status.size);
+println!("Processing: {}", status.processing);
+println!("Failed: {}", status.failed);
+```
+
+### Fairness Sub-Queue Inspection
+
+Get status for a specific tenant or category in a fairness queue:
+
+```rust
+// Check specific tenant sub-queue
+let status = queue.queue_status(
+    "jobs".to_string(),
+    Some("tenant-a".to_string())
+).await?;
+
+println!("Tenant-A pending: {}", status.size);
+println!("Disambiguators: {:?}", status.disambiguator_count);
+```
+
+### Monitoring Queue Health
+
+Monitor queue health by tracking processing messages vs. pending:
+
+```rust
+async fn monitor_queue_health(queue: &BroccoliQueue, queue_name: &str) -> Result<bool, BroccoliError> {
+    let status = queue.queue_status(queue_name.to_string(), None).await?;
+    
+    // Simple health check: queue is healthy if pending > 0 OR processing > 0
+    let is_healthy = status.size > 0 || status.processing > 0;
+    
+    println!("Queue '{queue_name}' health: {is_healthy}");
+    println!("  Pending: {}, Processing: {}, Failed: {}", 
+             status.size, status.processing, status.failed);
+    
+    Ok(is_healthy)
+}
+```
+
+### Fairness Queue Aggregation
+
+Get aggregated statistics across all fairness disambiguators:
+
+```rust
+// Get total stats across all fairness sub-queues
+let all_status = queue.queue_status("orders".to_string(), None).await?;
+println!("Total orders across all customers: {}", all_status.size);
+println!("Active customers: {:?}", all_status.disambiguator_count);
+
+// Get stats for just "customer-1"
+let customer1_status = queue.queue_status(
+    "orders".to_string(),
+    Some("customer-1".to_string())
+).await?;
+println!("Customer-1 specific orders: {}", customer1_status.size);
+```
+
+## Notes and Warnings
+
+<Warning>
+Calling queue_status with an empty string queue_name returns a `BroccoliError::QueueStatus`. This safety check prevents expensive Redis key scans that could impact performance.
+</Warning>
+
+<Note>
+Currently supported by Redis and RabbitMQ brokers. SurrealDB does not support all management operations.
+</Note>
+
+<Note>
+For fairness queues, calling without a disambiguator returns aggregated statistics across all sub-queues, while specifying a disambiguator returns statistics for that specific tenant/category only.
+</Note>
+
+## Related
+
+- [Management Guide](/guides/management) - Conceptual overview of queue management patterns
+- [Publishing Messages](/guides/publishing) - Message publishing options and batch operations
+- [Fairness Queues](/guides/fairness) - Understanding fairness queue behavior

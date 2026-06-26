@@ -1,0 +1,200 @@
+---
+title: "RabbitMQ as Broccoli Message Broker"
+sidebarTitle: "RabbitMQ"
+description: "RabbitMQ support in Broccoli uses the lapin AMQP client with deadpool connection pooling. Enable the rabbitmq feature flag to use it."
+---
+
+RabbitMQ integration in Broccoli provides enterprise-grade message queuing with full AMQP protocol support. It uses the lapin client library with deadpool connection pooling for high-performance async operations.
+
+## Feature Flag
+
+RabbitMQ support requires enabling the `rabbitmq` feature flag:
+
+```toml
+[dependencies]
+broccoli_queue = { version = "0.4", default-features = false, features = ["rabbitmq"] }
+```
+
+<Note>
+Use `default-features = false` to disable the default Redis backend when enabling RabbitMQ.
+</Note>
+
+## Connection URL
+
+Connect to RabbitMQ using AMQP URL format:
+
+```rust
+use broccoli_queue::BroccoliQueue;
+
+let queue = BroccoliQueue::builder("amqp://guest:guest@localhost:5672/%2f")
+    .build()
+    .await?;
+```
+
+**Supported URL formats:**
+- `amqp://user:password@host:port/vhost` - Standard connection
+- `amqps://user:password@host:port/vhost` - TLS-encrypted connection
+- Vhost must be URL-encoded (e.g., `/` becomes `%2f`)
+- Default credentials: `guest/guest` (localhost only)
+
+## Connection Pool
+
+RabbitMQ backend uses [deadpool-lapin](https://docs.rs/deadpool-lapin/) for connection pooling:
+
+- **Default pool size:** 10 connections
+- **Connection timeout:** 2 seconds
+- **Pool configuration:**
+
+```rust
+let queue = BroccoliQueue::builder("amqp://guest:guest@localhost:5672/%2f")
+    .pool_connections(20)  // Larger pool for high throughput
+    .build()
+    .await?;
+```
+
+## Exchange Architecture
+
+Broccoli creates and configures RabbitMQ resources automatically:
+
+### Exchange Setup
+- **Exchange name:** `broccoli`  \n- **Exchange type:** Topic exchange  \n- **Durability:** Durable (survives broker restart)  \n- **Auto-declare:** Automatic during connect
+
+### Queue Binding
+- **Routing key:** Queue name becomes the routing key
+- **Message properties:** 
+  - Delivery mode: 2 (persistent)
+  - Message ID: Task ID
+  - Headers: Attempts counter
+
+<Warning>
+The `broccoli` exchange must have permissions granted to your RabbitMQ user.
+</Warning>
+
+## Priority System
+
+RabbitMQ supports message priorities via the `x-max-priority` queue argument:
+
+```rust
+queue.publish("tasks", None, &task_payload, Some(PublishOptions {
+    priority: Some(2),  // High priority
+    ..Default::default()
+}))
+.await?;
+```
+
+- **Priority range:** 1-5 (mapped to RabbitMQ's 0-9 range)
+- **Queue creation:** Automatic with `x-max-priority: 5`
+- **Priority ordering:** Higher numbers = higher priority
+
+## Scheduled Messages
+
+RabbitMQ supports message scheduling through the delayed message exchange plugin:
+
+### Plugin Installation
+Ensure the `rabbitmq-delayed-message-exchange` plugin is installed and enabled:
+
+```bash
+rabbitmq-plugins enable rabbitmq_delayed_message_exchange
+```
+
+### Delayed Message Support
+```rust
+queue.publish("tasks", None, &task_payload, Some(PublishOptions {
+    delay: Some(Duration::seconds(300)),
+    ..Default::default()
+}))
+.await?;
+```
+
+- **Implementation:** Uses `x-delay` header
+- **Plugin required:** `rabbitmq-delayed-message-exchange`
+- **Schedule limit:** Up to ~24 days
+
+[Plugin installation guide](https://www.rabbitmq.com/blog/2015/04/16/scheduling-messages-with-rabbitmq)
+
+## Management Support
+
+Full management operations are supported with the `management` feature:
+
+<CodeGroup>
+```toml Cargo.toml
+[dependencies]
+broccoli_queue = { version = "0.4", features = ["rabbitmq", "management"] }
+```
+
+```rust
+// Check queue size
+let sizes = queue.size("tasks").await?;
+println!("Queue size: {:?}", sizes);
+
+// Cancel a message
+queue.cancel("tasks", message_id).await?;
+```
+</CodeGroup>
+
+## Consumer Acknowledgment
+
+RabbitMQ supports manual and automatic acknowledgment modes:
+
+```rust
+// Manual acknowledgment (default)
+let message = queue.consume("tasks", None).await?;
+queue.acknowledge("tasks", message).await?;
+
+// Automatic acknowledgment
+use broccoli_queue::queue::ConsumeOptions;
+let message = queue.consume("tasks", Some(ConsumeOptions {
+    auto_ack: Some(true),
+    ..Default::default()
+}))
+.await?;
+```
+
+## Complete Example
+
+```rust
+use broccoli_queue::queue::{BroccoliQueue, PublishOptions};
+use broccoli_queue::brokers::broker::BrokerMessage;
+use serde::{Deserialize, Serialize};
+use std::time::Duration;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct TaskData {
+    name: String,
+    priority: u8,
+}
+
+async fn rabbitmq_example() -> Result<(), Box<dyn std::error::Error>> {
+    // Connect to RabbitMQ
+    let queue = BroccoliQueue::builder("amqp://guest:guest@localhost:5672/%2f")
+        .pool_connections(15)
+        .failed_message_retry_strategy(Default::default())
+        .enable_scheduling(true)
+        .build()
+        .await?;
+
+    // Publish delayed message
+    let task = TaskData {
+        name: "Batch process users".to_string(),
+        priority: 3,
+    };
+    
+    queue.publish("scheduled-tasks", None, &task, Some(PublishOptions {
+        delay: Some(Duration::from_secs(3600)),  // 1 hour delay
+        priority: Some(3),
+        ..Default::default()
+    }))
+    .await?;
+
+    // Consume with fair scheduling
+    let message: Option<BrokerMessage<TaskData>> = queue.try_consume("fair-queue", None).await?;
+    if let Some(msg) = message {
+        println!("Processing task: {} (priority: {})", msg.payload.name, msg.priority);
+        
+        // Acknowledge message
+        queue.acknowledge("fair-queue", msg).await?;
+    }
+    
+    Ok(())
+}
+```

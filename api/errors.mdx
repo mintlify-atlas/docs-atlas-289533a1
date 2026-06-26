@@ -1,0 +1,157 @@
+---
+title: "BroccoliError: Error Type Reference for Broccoli"
+sidebarTitle: "Errors"
+description: "BroccoliError is the unified error enum for all Broccoli operations. Each variant covers a distinct failure mode from publish to consume to broker connectivity."
+---
+
+BroccoliError is the single error type returned by all BroccoliQueue methods, providing comprehensive error handling for message queue operations. All variants wrap contextual information to help diagnose issues during development and production.
+
+## Variants
+
+<ResponseField name="Broker(String)" type="String" required>
+Connection failures, pool initialization errors, and other broker-level issues. Common when the message broker is unreachable or misconfigured.
+</ResponseField>
+
+<ResponseField name="BrokerNonIdempotentOp(String)" type="String" required>
+Concurrent non-idempotent operations on the same topic. Can only occur with SurrealDB when doing multiple parallel reads on the same topic.
+</ResponseField>
+
+<ResponseField name="BrokerNonIdempotentRetriableOp(String)" type="String" required>
+Concurrent non-idempotent operations that can be retried. Can only occur with SurrealDB when doing multiple operations on the same table.
+</ResponseField>
+
+<ResponseField name="Publish(String)" type="String" required>
+Failed to send message to broker during publish operations. Common causes include serialization failures or broker unavailability.
+</ResponseField>
+
+<ResponseField name="Consume(String)" type="String" required>
+Failed to retrieve or deserialize message from broker. Can occur when the message format is corrupted or broker connectivity is lost.
+</ResponseField>
+
+<ResponseField name="Acknowledge(String)" type="String" required>
+Failed to acknowledge message processing, usually indicating broker connectivity issues.
+</ResponseField>
+
+<ResponseField name="Reject(String)" type="String" required>
+Failed to reject/requeue message, preventing proper retry or dead-letter handling.
+</ResponseField>
+
+<ResponseField name="Cancel(String)" type="String" required>
+Failed to cancel message processing during cleanup operations.
+</ResponseField>
+
+<ResponseField name="GetMessagePosition(String)" type="String" required>
+Failed to get message position for queue introspection operations.
+</ResponseField>
+
+<ResponseField name="Serialization(serde_json::Error)" type="serde_json::Error" required>
+JSON serialization/deserialization failure when converting between internal and user types.
+</ResponseField>
+
+<ResponseField name="Redis(redis::RedisError)" type="redis::RedisError" required>
+Redis-specific error when the redis feature is enabled. Wraps the underlying Redis error from the redis crate.
+</ResponseField>
+
+<ResponseField name="SurrealDB(surrealdb::Error)" type="surrealdb::Error" required>
+SurrealDB error when the surrealdb feature is enabled. Wraps the underlying SurrealDB error.
+</ResponseField>
+
+<ResponseField name="Job(String)" type="String" required>
+Job processing error returned from your custom handler functions.
+</ResponseField>
+
+<ResponseField name="QueueStatus(String)" type="String" required>
+Management API error when retrieving queue status or performing administrative operations.
+</ResponseField>
+
+<ResponseField name="ConnectionTimeout(u32)" type="u32" required>
+Connection timeout after the specified number of retry attempts.
+</ResponseField>
+
+<ResponseField name="NotImplemented" type="" required>
+Feature not implemented for the selected broker backend. Use `broker_feature_available()` to check compatibility.
+</ResponseField>
+
+## Error Handling Pattern
+
+```rust
+use broccoli_queue::error::BroccoliError;
+use broccoli_queue::queue::BroccoliQueue;
+
+let queue = BroccoliQueue::builder("redis://localhost:6379")
+    .build()
+    .await?;
+
+match queue.publish("jobs", None, &message, None).await {
+    Ok(published) => {
+        println!("Published: {}", published.task_id);
+    }
+    Err(BroccoliError::Broker(e)) => {
+        eprintln!("Broker connection error: {}", e);
+        // Handle connection issue - maybe retry connection
+    }
+    Err(BroccoliError::Publish(e)) => {
+        eprintln!("Publish failed: {}", e);
+        // Handle publish failure - maybe retry publish
+    }
+    Err(BroccoliError::Serialization(e)) => {
+        eprintln!("Message serialization failed: {}", e);
+        // Fix message format
+    }
+    Err(e) => {
+        eprintln!("Other error: {}", e);
+        // Handle other errors
+    }
+}
+```
+
+## Platform-Specific Variants
+
+<Note>
+The `Redis` and `SurrealDB` error variants are only available when their respective feature flags are enabled:
+- `Redis`: Enable with `--features redis`
+- `SurrealDB`: Enable with `--features surrealdb`
+</Note>
+
+## Display and Error Traits
+
+BroccoliError implements both `std::error::Error` and `Display`, allowing integration with standard Rust error handling:
+
+```rust
+use std::error::Error;
+
+fn handle_broccoli_error(e: BroccoliError) {
+    // Can be printed directly
+    eprintln!("Error: {}", e);
+    
+    // Can access source chain
+    if let Some(source) = e.source() {
+        eprintln!("Caused by: {}", source);
+    }
+}
+```
+
+## Common Error Patterns
+
+### Connection Issues
+```rust
+if let Err(BroccoliError::Broker(ref e)) = result {
+    if e.contains("connection") {
+        // Retry connection after delay
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        reconnect().await?;
+    }
+}
+```
+
+### Serialization Errors
+```rust
+match queue.consume::<MyType>("jobs", None).await {
+    Err(BroccoliError::Serialization(e)) => {
+        eprintln!("Message format incompatible: {}", e);
+        // Consume as raw string, skip, or log for debugging
+    }
+    Err(e) => return Err(e.into()),
+    Ok(msg) => msg,
+}
+```

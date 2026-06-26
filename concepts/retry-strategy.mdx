@@ -1,0 +1,170 @@
+---
+title: "Configuring Retry Strategies for Failed Messages"
+sidebarTitle: "Retry Strategy"
+description: "RetryStrategy controls how many times a failed message is retried before moving to the dead-letter queue. Default is 3 attempts with retries enabled."
+---
+
+The `RetryStrategy` struct configures how Broccoli handles messages that your handlers reject. Instead of losing failed tasks immediately, Broccoli can automatically retry them according to your strategy, then move exhausted messages to a failed queue for later investigation.
+
+## Understanding RetryStrategy
+
+Broccoli's retry system prevents permanent message loss from transient failures like network timeouts, rate-limited APIs, or temporary service outages. By configuring retries appropriately, applications become more resilient while ensuring genuinely broken messages don't loop infinitely.
+
+```rust
+pub struct RetryStrategy {
+    pub retry_failed: bool,    // Enable retries? Default: true
+    pub attempts: Option<u8>,   // Max attempts. Default: Some(3)
+}
+```
+
+The struct uses option types to distinguish between "use default" behavior and explicitly setting values. This pattern lets the builder API express configuration intent clearly.
+
+## Default Behavior
+
+Out of the box, Broccoli provides reasonable defaults balancing reliability with system resources:
+
+- ✅ Retry failed messages: `retry_failed=true`  
+- ✅ Maximum attempts limit: 3 tries total
+- ✅ No retry delay (immediate rescheduling)
+- ✅ After 3 failures: moves to `{topic}_failed` queue permanently
+
+This default handles the common scenario where temporary issues resolve quickly, while genuine programming errors don't waste resources on indefinite loops.
+
+## Builder API
+
+The fluent builder creates custom strategies without complex construction:
+
+```rust
+// Basic creation - uses defaults
+let strategy = RetryStrategy::new();
+
+// Create custom with specified attempts
+let strategy = RetryStrategy::new()
+    .with_attempts(5);
+
+// Configure both attempts and retry toggle
+let strategy = RetryStrategy::new()
+    .retry_failed(false)      // Disable retries entirely
+    .with_attempts(3);
+```
+
+Method chaining lets you compose different configurations efficiently while preserving the original pattern through the `self` return type.
+
+## Applying Your Strategy
+
+Strategies attach to queue instances during construction using the builder:
+
+```rust
+// Default (3 retries)
+let queue = BroccoliQueue::builder("redis://localhost:6379")
+    .failed_message_retry_strategy(RetryStrategy::new())
+    .build()
+    .await?;
+
+// Custom 5 retries
+let strategy = RetryStrategy::new().with_attempts(5);
+let queue = BroccoliQueue::builder("redis://localhost:6379")
+    .failed_message_retry_strategy(strategy)
+    .build()
+    .await?;
+
+// No retries - fail immediately
+let strategy = RetryStrategy::new().retry_failed(false);
+let queue = BroccoliQueue::builder("redis://localhost:6379")
+    .failed_message_retry_strategy(strategy)
+    .build()
+    .await?;
+```
+
+Note that retry configuration applies when the queue instance is built - changes afterward require creating a new queue connection.
+
+## Unlimited Retries Strategy
+
+Broccoli doesn't support technically unlimited retries with `attempts: None` due to safeguards against infinite loops. Instead, specify a high number for "effectively unlimited":
+
+```rust
+// Treat as unlimited by using high number
+let strategy = RetryStrategy::new()
+    .with_attempts(u8::MAX); // 255 attempts - essentially forever
+
+let queue = BroccoliQueue::builder("redis://localhost:6379")
+    .failed_message_retry_strategy(strategy)
+    .build()
+    .await?;
+```
+
+This safely handles scenarios like cron jobs with intermittent dependencies while preventing programming errors from consuming infinite resources.
+
+## Retry Flow and Interaction
+
+When a message fails processing, Broccoli follows this logic:
+
+1. **Handler returns `Err`** - Broccoli catches the `BroccoliError`
+2. **Check retry strategy** - If retries enabled and attempts < limit
+3. **Increment attempts** - `message.attempts += 1`  
+4. **Reschedule message** - Moves back to main queue
+5. **Next consumption** - Message attempts again
+6. **Retry exhausted** - Moves to failed queue permanently
+
+For message `reject()` operations, the attempt counter increments accordingly whether retries are enabled or not.
+
+## Code Examples
+
+**Default retry configuration (3 attempts)** - handles transient network issues:
+```rust
+let queue = BroccoliQueue::builder("redis://localhost:6379")
+    .failed_message_retry_strategy(Default::default()) // Uses Some(3) retry_attempts
+    .build()
+    .await?;
+```
+
+**High-frequency API - 8 attempts with delays** - accounts for rate limits and service windows:
+```rust
+// Strategy definition
+let api_strategy = RetryStrategy::new()
+    .with_attempts(8);
+    
+queue = BroccoliQueue::builder("redis://localhost:6379")
+    .failed_message_retry_strategy(api_strategy)
+    .build()
+    .await?;
+
+// Use in handler logic with exponential backoff
+queue.process_messages("api_calls", None, None, |msg| async move {
+    let backoff = Duration::from_secs(2_u64.pow(msg.attempts.min(10) as u32));
+    sleep(backoff).await;
+    
+    call_external_api(&msg.payload).await
+}).await?;
+```
+
+**Immediate failing scenario** - strict SLA requirements without retry costs:
+```rust
+// Strategy: no retries - message fails fast
+let strict_strategy = RetryStrategy::new().retry_failed(false);
+
+let queue = BroccoliQueue::builder("redis://localhost:6379")
+    .failed_message_retry_strategy(strict_strategy)
+    .build()
+    .await?;
+```
+
+## Failed Queue Behavior
+
+Once retries are exhausted (or disabled), messages permanently move to the failed queue as `{topic}_failed`. Unlike the processing queue that holds single attempts, this queue aggregates messages requiring manual intervention:
+
+```rust
+// Check failed message count
+let failed_count = queue.size("data_processing_failed").await?; 
+println!("{} failed messages need attention", failed_count["data_processing_failed"]);
+
+// Move or reprocess from failed queue
+let failed_message = queue.consume("data_processing_failed").await?;
+process_manually(failed_message).await?;
+```
+
+Failed queues use the same structure as the original messages but don't participate in standard consumption loops, ensuring genuine problems don't continuously reenter processing.
+
+<Card title="Monitoring Failed Queues" icon="warning">
+Set up alerts on `{topic}_failed` queue sizes. Sharp increases often indicate systematic issues requiring immediate attention rather than transient failures.
+</Card>

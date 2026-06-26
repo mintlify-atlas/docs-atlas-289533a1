@@ -1,0 +1,151 @@
+---
+title: "Publishing Messages with Broccoli Queue"
+sidebarTitle: "Publishing"
+description: "Learn how to publish single and batch messages to a Broccoli queue, and control TTL, priority, delay, and scheduled delivery using PublishOptions."
+---
+
+Broccoli's publishing API lets you send typed messages to a named queue with a single async call. You can publish one message at a time or an entire batch, and optionally attach delivery options such as a relative delay, an absolute schedule time, a time-to-live, or a priority level.
+
+## Single Message Publish
+
+Use `queue.publish` to send one message to a topic:
+
+```rust
+use broccoli_queue::queue::{BroccoliQueue, PublishOptions};
+use serde::{Serialize, Deserialize};
+
+#[derive(Clone, Serialize, Deserialize)]
+struct Job {
+    id: String,
+    task_name: String,
+}
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let queue = BroccoliQueue::builder("redis://localhost:6379")
+        .pool_connections(5)
+        .build()
+        .await?;
+
+    let job = Job { id: "job-1".into(), task_name: "process_data".into() };
+
+    let published = queue.publish("jobs", None, &job, None).await?;
+    println!("Published message with ID: {}", published.task_id);
+    Ok(())
+}
+```
+
+The return value is a `BrokerMessage<T>` containing the assigned `task_id` UUID, which you can use for tracking.
+
+## Batch Publish
+
+Use `queue.publish_batch` to send multiple messages in a single call. This is more efficient than calling `publish` in a loop:
+
+```rust
+let jobs = vec![
+    Job { id: "job-1".into(), task_name: "process_data".into() },
+    Job { id: "job-2".into(), task_name: "generate_report".into() },
+];
+
+let published = queue.publish_batch("jobs", None, jobs, None).await?;
+println!("Published {} messages", published.len());
+```
+
+## Publish Options
+
+`PublishOptions` controls message delivery behaviour. All fields are optional — pass `None` for defaults.
+
+### Priority
+
+Messages have a priority of 1 (highest) to 5 (lowest, default). Lower-numbered priorities are dequeued first:
+
+```rust
+use broccoli_queue::queue::PublishOptions;
+
+let options = PublishOptions::builder()
+    .priority(1) // highest priority
+    .build();
+
+queue.publish("jobs", None, &job, Some(options)).await?;
+```
+
+<Warning>
+The `.priority()` builder method panics if you pass a value outside the range 1–5.
+</Warning>
+
+### Relative Delay
+
+Delay delivery by a duration relative to now:
+
+```rust
+use time::Duration;
+
+let options = PublishOptions::builder()
+    .delay(Duration::seconds(30))
+    .build();
+
+queue.publish("jobs", None, &job, Some(options)).await?;
+```
+
+<Note>
+Delayed messages require `.enable_scheduling(true)` on the queue builder. For RabbitMQ, you must also install the `rabbitmq-delayed-message-exchange` plugin. See [Scheduling](/guides/scheduling).
+</Note>
+
+### Absolute Schedule Time
+
+Schedule a message for delivery at a specific UTC timestamp:
+
+```rust
+use time::{OffsetDateTime, Duration};
+
+let deliver_at = OffsetDateTime::now_utc() + Duration::hours(1);
+
+let options = PublishOptions::builder()
+    .schedule_at(deliver_at)
+    .build();
+
+queue.publish("jobs", None, &job, Some(options)).await?;
+```
+
+### Time-to-Live (TTL)
+
+Set an expiry duration. If the message is not consumed before the TTL expires, it is discarded:
+
+```rust
+let options = PublishOptions::builder()
+    .ttl(Duration::minutes(10))
+    .build();
+
+queue.publish("jobs", None, &job, Some(options)).await?;
+```
+
+## Full Options Example
+
+You can combine options using the builder:
+
+```rust
+use time::{Duration, OffsetDateTime};
+use broccoli_queue::queue::PublishOptions;
+
+let options = PublishOptions::builder()
+    .priority(2)
+    .delay(Duration::seconds(10))
+    .ttl(Duration::minutes(5))
+    .build();
+
+let results = queue.publish_batch("jobs", None, jobs, Some(options)).await?;
+```
+
+## Disambiguator (Fairness Routing)
+
+Pass a disambiguator string to route the message to a per-tenant sub-queue. This is used for fairness queuing to prevent one producer from starving others:
+
+```rust
+queue.publish("jobs", Some("tenant-a".to_string()), &job, None).await?;
+```
+
+See [Fairness Queues](/guides/fairness) for full details on how fairness routing works.
+
+<Tip>
+The disambiguator is stored on the `BrokerMessage` and is preserved through the full message lifecycle. Your consumer will see the same disambiguator value you published with.
+</Tip>

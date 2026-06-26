@@ -1,0 +1,121 @@
+---
+title: "Scheduling Delayed and Timed Message Delivery"
+sidebarTitle: "Scheduling"
+description: "Schedule Broccoli messages for future delivery using a relative delay or an absolute UTC timestamp. Requires enable_scheduling(true) on the queue builder."
+---
+
+Broccoli supports deferred message delivery in two forms: a relative delay (e.g. "deliver this message in 30 seconds") and an absolute schedule time (e.g. "deliver at 2 PM UTC tomorrow"). Both are controlled through `PublishOptions` and require scheduling to be explicitly enabled on the queue.
+
+## Enabling Scheduling
+
+Add `.enable_scheduling(true)` to the queue builder before calling `.build()`:
+
+```rust
+let queue = BroccoliQueue::builder("redis://localhost:6379")
+    .enable_scheduling(true)
+    .pool_connections(5)
+    .build()
+    .await?;
+```
+
+<Warning>
+For RabbitMQ, scheduled messages require the [`rabbitmq-delayed-message-exchange`](https://www.rabbitmq.com/blog/2015/04/16/scheduling-messages-with-rabbitmq) plugin to be installed and enabled. Without it, scheduling will not work correctly.
+</Warning>
+
+## Relative Delay
+
+Use `PublishOptions::builder().delay(duration)` to hold a message for a specified duration before it becomes visible to consumers:
+
+```rust
+use broccoli_queue::queue::{BroccoliQueue, PublishOptions};
+use time::Duration;
+use serde::{Serialize, Deserialize};
+
+#[derive(Clone, Serialize, Deserialize)]
+struct ReminderJob { user_id: String, message: String }
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let queue = BroccoliQueue::builder("redis://localhost:6379")
+        .enable_scheduling(true)
+        .build()
+        .await?;
+
+    let job = ReminderJob {
+        user_id: "user-42".into(),
+        message: "Your trial expires soon".into(),
+    };
+
+    // Deliver 10 seconds from now
+    let options = PublishOptions::builder()
+        .delay(Duration::seconds(10))
+        .build();
+
+    let published = queue.publish("reminders", None, &job, Some(options)).await?;
+    println!("Scheduled for delivery in 10s: {}", published.task_id);
+    Ok(())
+}
+```
+
+## Absolute Schedule Time
+
+Use `.schedule_at(time: OffsetDateTime)` to specify an exact UTC delivery moment:
+
+```rust
+use time::{OffsetDateTime, Duration};
+
+// Schedule for 1 hour from now
+let deliver_at = OffsetDateTime::now_utc() + Duration::hours(1);
+
+let options = PublishOptions::builder()
+    .schedule_at(deliver_at)
+    .build();
+
+queue.publish("jobs", None, &job, Some(options)).await?;
+```
+
+<Note>
+If the `scheduled_at` timestamp is in the past, the message is delivered immediately.
+</Note>
+
+## Time-to-Live (TTL)
+
+TTL sets an expiry window. If the message is not consumed before the TTL elapses, it is discarded and never delivered:
+
+```rust
+let options = PublishOptions::builder()
+    .ttl(Duration::minutes(5))
+    .build();
+
+queue.publish("jobs", None, &job, Some(options)).await?;
+```
+
+TTL can be combined with a delay or scheduled_at — the message must be both ready for delivery (after delay/schedule) and not yet expired (before TTL) to be consumed.
+
+## Batch Scheduling
+
+Publish multiple scheduled messages in one call:
+
+```rust
+use serde::{Serialize, Deserialize};
+use time::Duration;
+
+#[derive(Clone, Serialize, Deserialize)]
+struct JobPayload { id: String, task_name: String }
+
+let jobs = vec![
+    JobPayload { id: "job-1".into(), task_name: "process_data".into() },
+    JobPayload { id: "job-2".into(), task_name: "generate_report".into() },
+];
+
+let options = PublishOptions::builder()
+    .delay(Duration::seconds(10))
+    .build();
+
+let published = queue.publish_batch("jobs", None, jobs, Some(options)).await?;
+println!("Scheduled {} jobs", published.len());
+```
+
+<Tip>
+Only set one of `delay` or `scheduled_at` in a single `PublishOptions`. Setting both is undefined behaviour and backend-dependent — use `delay` for relative scheduling and `schedule_at` for absolute scheduling.
+</Tip>
